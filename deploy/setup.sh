@@ -11,6 +11,7 @@ umask 077
 ORCA_VERSION=v2.5.5
 ORCA_FILE=OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.5.AppImage
 ORCA_SHA256=9b54233d2d9bea7f670a5a80db4b4c27c8368e9f07950832caf476ea811586d6
+ORCA_COMMIT=3c88cf761ea11187b6b7fb48b2e0dd85ddf8a49a
 
 SRC=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ariadne
@@ -18,6 +19,7 @@ ENVF=$CONF/ariadne.env
 UNITS=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 ORCA_DIR=$HOME/.local/opt/ariadne-orca-$ORCA_VERSION
 ORCA_BIN=$ORCA_DIR/orca
+PROFILES=$ORCA_DIR/source/resources/profiles/BBL
 TOOLS=$HOME/.local/opt/ariadne-tools
 export PATH="$PATH:$TOOLS/bin"
 JOBS=$HOME/ariadne-jobs
@@ -91,6 +93,16 @@ install_orca() {
   mkdir -p "$ORCA_DIR"; mv "$tmp/squashfs-root" "$ORCA_DIR/app"; unlink "$tmp/orca.AppImage"; rmdir "$tmp"
 }
 
+# The app ships its printer settings packed in its own format; the same release's source has them as plain files.
+install_profiles() {
+  [ -d "$PROFILES/machine" ] && return 0
+  have git || die "git is needed first"
+  local tmp; tmp=$(mktemp -d "$ORCA_DIR/source.XXXXXX")
+  git -c advice.detachedHead=false clone -q --depth 1 --filter=blob:none --sparse -b "$ORCA_VERSION" https://github.com/OrcaSlicer/OrcaSlicer "$tmp"
+  [ "$(git -C "$tmp" rev-parse HEAD)" = "$ORCA_COMMIT" ] || die "the OrcaSlicer source is not the expected release ($tmp)"
+  git -C "$tmp" sparse-checkout set resources/profiles/BBL; mv -T "$tmp" "$ORCA_DIR/source"
+}
+
 wrap_orca() { # its own settings folder, so an OrcaSlicer someone already uses here keeps its settings
   cat > "$ORCA_BIN" <<W
 #!/bin/sh
@@ -120,7 +132,7 @@ lib_packages() { # names the packages that hold what the slicer is missing
 
 install_all() {
   have node && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ] || die "Node 20 or newer is needed first"
-  local m l p; install_orca
+  local m l p; install_orca; install_profiles
   m=$(missing_packages); l=$(lib_packages); [ -z "$m$l" ] || private_add $m $l
   for p in $m; do wrap "$p"; done
   l=$(missing_libs | tr '\n' ' '); [ -z "$l" ] || die "OrcaSlicer still needs: $l"
@@ -130,7 +142,7 @@ install_all() {
     install -m 600 "$SRC/config/ariadne.env.example" "$ENVF"
     echo local | set_env ARIADNE_STORAGE; echo "$JOBS" | set_env ARIADNE_LOCAL_DIR
   fi
-  echo "$ORCA_BIN" | set_env ARIADNE_SLICER_BIN; echo "$ORCA_DIR/app/resources/profiles/BBL" | set_env ARIADNE_SLICER_PROFILES
+  echo "$ORCA_BIN" | set_env ARIADNE_SLICER_BIN; echo "$PROFILES" | set_env ARIADNE_SLICER_PROFILES
   local f; for f in service timer; do
     sed "s#%h/ariadne#$SRC#g; s#/usr/bin/env node#$(command -v node)#; s#^\[Service\]#[Service]\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin:$TOOLS/bin#" "$SRC/deploy/systemd/ariadne-watcher.$f" > "$UNITS/ariadne-watcher.$f"
   done
@@ -148,7 +160,7 @@ trial() { # its own folders, and no printer, camera or broker address reaches it
 { "job_id": "ZZ-TEST-TOP", "source_file": "spinning_top.scad", "mode": "dry_run_fallback", "filament": { "type": "PLA" }, "ams_lite": { "target_slot": 1 }, "layer_height_mm": 0.2, "infill_pct": 15 }
 J
   env -i HOME="$HOME" PATH="$PATH" ARIADNE_ENV_FILE=/nonexistent ARIADNE_MODE=dry_run ARIADNE_STATE_DIR="$t/state" ARIADNE_STORAGE=local ARIADNE_LOCAL_DIR="$t/jobs" \
-    ARIADNE_SLICER_BIN="$ORCA_BIN" ARIADNE_SLICER_PROFILES="$ORCA_DIR/app/resources/profiles/BBL" node "$SRC/bin/ariadne.js" tick
+    ARIADNE_SLICER_BIN="$ORCA_BIN" ARIADNE_SLICER_PROFILES="$PROFILES" node "$SRC/bin/ariadne.js" tick
   ls -l "$t/jobs/Sliced"
   [ -s "$t/jobs/Sliced/ZZ-TEST-TOP.gcode.3mf" ] || die "no sliced file came out; look in $t"
   say "done     the test top was sliced for the A1 mini. Nothing was sent anywhere. Files: $t"
