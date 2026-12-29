@@ -1,0 +1,14 @@
+name: Slicer probe
+on: { push: { branches: [claude/ariadne-pipeline-fix] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          curl -fsSL -o o.AppImage https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.5/OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.5.AppImage
+          echo "9b54233d2d9bea7f670a5a80db4b4c27c8368e9f07950832caf476ea811586d6  o.AppImage" | sha256sum -c
+          chmod +x o.AppImage; ./o.AppImage --appimage-extract >/dev/null; cd squashfs-root/resources
+          ls; ls -la profiles | head -20; ls -la profiles/BBL profiles/BBL/filament | head -60; ls -la profiles/BBL.json; head -c 1500 profiles/BBL.json
+          echo; echo ==NAMED; grep -rlE "Bambu Lab A1 mini 0.4 nozzle" . | head -20; find . -iname '*A1M*' | head -20; find .. -size +3M | head -30
