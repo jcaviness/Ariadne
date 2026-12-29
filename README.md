@@ -36,6 +36,10 @@ systemctl --user daemon-reload && systemctl --user enable --now ariadne-watcher.
 
 `ariadne doctor` says what works and what is missing. It sends nothing that heats or moves the printer.
 
+### Home Assistant
+
+The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
+
 ### Teach it the plate
 
 1. Take at least 3 pictures of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the picture, 0 to 1.
