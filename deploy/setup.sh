@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Installs Ariadne for one user, in test mode, without touching anything already on the machine.
+#   check     look only, change nothing (default)
+#   install   add what is missing, then start the timer in test mode on a local folder
+#   trial     slice the test spinning top with the real slicer and print nothing
+#   connect   type the printer, camera, Home Assistant or Drive logins on this machine
+#   remove    take out what install added; packages, settings and job files stay
+set -euo pipefail
+umask 077
+
+ORCA_VERSION=@VERSION@
+ORCA_FILE=@FILE@
+ORCA_SHA256=@SHA@
+
+SRC=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ariadne
+ENVF=$CONF/ariadne.env
+UNITS=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+ORCA_DIR=$HOME/.local/opt/ariadne-orca-$ORCA_VERSION
+ORCA_BIN=$ORCA_DIR/orca
+JOBS=$HOME/ariadne-jobs
+PACKAGES=(ffmpeg openscad rclone)
+
+say() { printf '%s\n' "$*"; }
+die() { say "STOP  $*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+missing_packages() { local p; for p in "${PACKAGES[@]}"; do have "$p" || printf '%s ' "$p"; done; }
+user_systemd() { systemctl --user show-environment >/dev/null 2>&1; }
+
+set_env() { # KEY, with the value on stdin so it never shows in the process list
+  node -e '
+    const fs = require("fs"), [f, k] = process.argv.slice(1), v = fs.readFileSync(0, "utf8").replace(/\n$/, "");
+    if (/[\r\n]/.test(v)) throw new Error("value has a line break");
+    const t = fs.readFileSync(f, "utf8"), re = new RegExp(`^${k}=.*$`, "m"), line = `${k}=${v}`;
+    fs.writeFileSync(f + ".new", re.test(t) ? t.replace(re, () => line) : `${t.replace(/\n?$/, "\n")}${line}\n`, { mode: 0o600 });
+    fs.renameSync(f + ".new", f);' "$ENVF" "$1"
+}
+
+missing_libs() { # shared libraries the slicer still needs on this machine
+  LD_LIBRARY_PATH="$ORCA_DIR/app/bin:$ORCA_DIR/app/lib" ldd "$ORCA_DIR/app/bin/orca-slicer" 2>/dev/null | awk '/not found/{print $1}' | sort -u
+}
+
+check() {
+  local bad=0 m
+  . /etc/os-release; say "system   $PRETTY_NAME, $(uname -m), glibc $(ldd --version | awk 'NR==1{print $NF}')"
+  say "space    $(df -Ph "$HOME" | awk 'NR==2{print $4}') free in the home folder"
+  if have node && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ]; then say "ok       node $(node -v)"; else say "needs    Node 20 or newer"; bad=1; fi
+  for m in "${PACKAGES[@]}"; do if have "$m"; then say "ok       $m"; else say "needs    $m"; fi; done
+  if [ -x "$ORCA_BIN" ]; then m=$(missing_libs | tr '\n' ' '); if [ -z "$m" ]; then say "ok       OrcaSlicer $ORCA_VERSION"; else say "needs    libraries for OrcaSlicer: $m"; fi; else say "needs    OrcaSlicer $ORCA_VERSION"; fi
+  if user_systemd; then say "ok       user timers"; else say "needs    a normal login for this user, so its timers can run"; bad=1; fi
+  if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then say "ok       timers run while logged out"; else say "needs    timers allowed while logged out"; fi
+  if [ -f "$ENVF" ]; then say "found    $ENVF, mode $(sed -n 's/^ARIADNE_MODE=//p' "$ENVF")"; fi
+  if systemctl --user cat ariadne-watcher.timer >/dev/null 2>&1; then say "found    ariadne timer: $(systemctl --user is-active ariadne-watcher.timer || true)"; fi
+  say "found    services here that look related: $( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain) 2>/dev/null | awk '{print $1}' | grep -iE 'ariadne|bambu|orca|print' | grep -viE '^cups|ariadne-watcher' | tr '\n' ' ' || true)"
+  return $bad
+}
+
+apt_add() { # only ever adds: refuses if apt would remove or upgrade anything
+  local plan; plan=$(apt-get -s install --no-install-recommends --no-upgrade "$@") || die "apt cannot find: $*"
+  if grep -qE '^Remv|^Inst [^ ]+ \[' <<<"$plan"; then die "adding $* would change packages already here; nothing was installed"; fi
+  local cmd=(apt-get install -y --no-install-recommends --no-upgrade "$@")
+  if [ "$(id -u)" = 0 ]; then DEBIAN_FRONTEND=noninteractive "${cmd[@]}"
+  elif sudo -n true 2>/dev/null; then sudo -n env DEBIAN_FRONTEND=noninteractive "${cmd[@]}"
+  elif [ -t 0 ]; then sudo "${cmd[@]}"
+  else die "needs a password on this machine. Run there: sudo ${cmd[*]}"; fi
+}
+
+install_orca() {
+  [ -x "$ORCA_BIN" ] && return 0
+  [ "$(uname -m)" = x86_64 ] || die "this OrcaSlicer build is for x86_64"
+  local tmp; tmp=$(mktemp -d "$HOME/.ariadne-orca.XXXXXX")
+  curl -fsSL --retry 3 -o "$tmp/orca.AppImage" "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/$ORCA_VERSION/$ORCA_FILE"
+  echo "$ORCA_SHA256  $tmp/orca.AppImage" | sha256sum -c --quiet || die "the OrcaSlicer download is not the expected file; it was not run ($tmp)"
+  chmod +x "$tmp/orca.AppImage"; (cd "$tmp" && ./orca.AppImage --appimage-extract >/dev/null)
+  mkdir -p "$ORCA_DIR"; mv "$tmp/squashfs-root" "$ORCA_DIR/app"; unlink "$tmp/orca.AppImage"; rmdir "$tmp"
+  # Its own settings folder, so an OrcaSlicer someone already uses here keeps its settings.
+  cat > "$ORCA_BIN" <<W
+#!/bin/sh
+export HOME="$ORCA_DIR/home" XDG_CONFIG_HOME="$ORCA_DIR/home/.config" LD_LIBRARY_PATH="$ORCA_DIR/app/bin:$ORCA_DIR/app/lib"
+exec "$ORCA_DIR/app/bin/orca-slicer" "\$@"
+W
+  chmod 700 "$ORCA_BIN"; mkdir -p "$ORCA_DIR/home/.config"
+}
+
+orca_libs() {
+  local libs want=() l p; libs=$(missing_libs); [ -z "$libs" ] && return 0
+  have apt-get || die "OrcaSlicer needs these libraries: $libs"
+  for l in $libs; do
+    case $l in
+      libwebkit2gtk-4.1.so*) p=libwebkit2gtk-4.1-0 ;; libjavascriptcoregtk-4.1.so*) p=libjavascriptcoregtk-4.1-0 ;;
+      libGL.so*) p=libgl1 ;; libOpenGL.so*) p=libopengl0 ;; libGLU.so*) p=libglu1-mesa ;; libEGL.so*) p=libegl1 ;;
+      libgtk-3.so*|libgdk-3.so*) p=libgtk-3-0t64 ;; libsoup-3.0.so*) p=libsoup-3.0-0 ;; libsecret-1.so*) p=libsecret-1-0 ;;
+      libgstreamer-1.0.so*|libgstbase-1.0.so*) p=libgstreamer1.0-0 ;; libgst*) p=libgstreamer-plugins-base1.0-0 ;;
+      libmspack.so*) p=libmspack0t64 ;; libSM.so*) p=libsm6 ;; libICE.so*) p=libice6 ;;
+      *) die "OrcaSlicer needs $l and this script does not know which package has it" ;;
+    esac
+    apt-cache show "$p" >/dev/null 2>&1 || p=${p%t64}
+    [[ " ${want[*]-} " == *" $p "* ]] || want+=("$p")
+  done
+  apt_add "${want[@]}"
+  libs=$(missing_libs); [ -z "$libs" ] || die "OrcaSlicer still needs: $libs"
+}
+
+install_all() {
+  have node && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ] || die "Node 20 or newer is needed first"
+  local m; m=$(missing_packages); if [ -n "$m" ]; then have apt-get || die "please add: $m"; apt_add $m; fi
+  install_orca; orca_libs
+  mkdir -p "$CONF" "$UNITS" "$JOBS"
+  if [ ! -f "$ENVF" ]; then
+    install -m 600 "$SRC/config/ariadne.env.example" "$ENVF"
+    echo local | set_env ARIADNE_STORAGE; echo "$JOBS" | set_env ARIADNE_LOCAL_DIR
+  fi
+  echo "$ORCA_BIN" | set_env ARIADNE_SLICER_BIN; echo "$ORCA_DIR/app/resources/profiles/BBL" | set_env ARIADNE_SLICER_PROFILES
+  local f; for f in service timer; do
+    sed "s#%h/ariadne#$SRC#g; s#/usr/bin/env node#$(command -v node)#" "$SRC/deploy/systemd/ariadne-watcher.$f" > "$UNITS/ariadne-watcher.$f"
+  done
+  if user_systemd; then
+    systemctl --user daemon-reload; systemctl --user enable --now ariadne-watcher.timer
+    loginctl enable-linger "$USER" 2>/dev/null || say "note     timers stop when $USER logs out. To change that, run there: sudo loginctl enable-linger $USER"
+  else say "note     no user timers in this login, so the timer was not started"; fi
+  say "done     Ariadne is installed in $(sed -n 's/^ARIADNE_MODE=//p' "$ENVF") mode"
+}
+
+trial() { # its own folders, and no printer, camera or broker address reaches it
+  local t; t=$(mktemp -d); mkdir -p "$t/jobs/Inbox"
+  cp "$SRC/tests/fixtures/spinning_top.scad" "$t/jobs/Inbox/"
+  cat > "$t/jobs/Inbox/ZZ-TEST-TOP_job.json" <<'J'
+{ "job_id": "ZZ-TEST-TOP", "source_file": "spinning_top.scad", "mode": "dry_run_fallback", "filament": { "type": "PLA" }, "ams_lite": { "target_slot": 1 }, "layer_height_mm": 0.2, "infill_pct": 15 }
+J
+  env -i HOME="$HOME" PATH="$PATH" ARIADNE_ENV_FILE=/nonexistent ARIADNE_MODE=dry_run ARIADNE_STATE_DIR="$t/state" ARIADNE_STORAGE=local ARIADNE_LOCAL_DIR="$t/jobs" \
+    ARIADNE_SLICER_BIN="$ORCA_BIN" ARIADNE_SLICER_PROFILES="$ORCA_DIR/app/resources/profiles/BBL" node "$SRC/bin/ariadne.js" tick
+  ls -l "$t/jobs/Sliced"
+  [ -s "$t/jobs/Sliced/ZZ-TEST-TOP.gcode.3mf" ] || die "no sliced file came out; look in $t"
+  say "done     the test top was sliced for the A1 mini. Nothing was sent anywhere. Files: $t"
+}
+
+ask() { local v; read -rp "$1 (Enter keeps the current one): " v; [ -z "$v" ] || printf '%s' "$v" | set_env "$2"; }
+ask_hidden() { local v; read -rsp "$1, hidden as you type (Enter keeps the current one): " v; echo; [ -z "$v" ] || printf '%s' "$v" | set_env "$2"; }
+
+connect() {
+  [ -t 0 ] || die "run this yourself in a terminal on this machine; it asks for logins"
+  [ -f "$ENVF" ] || die "run install first"
+  case ${1:-} in
+    printer) ask "Printer address, from its network screen" ARIADNE_PRINTER_HOST; ask "Printer serial number" ARIADNE_PRINTER_SERIAL; ask_hidden "Printer access code" ARIADNE_PRINTER_ACCESS_CODE ;;
+    camera)
+      local h u p; read -rp "Camera address: " h; read -rp "Camera account name: " u; read -rsp "Camera account password, hidden as you type: " p; echo
+      [ -n "$h" ] && [ -n "$u" ] && [ -n "$p" ] || die "all three are needed; nothing was saved"
+      printf '%s\n%s\n%s' "$h" "$u" "$p" | node -e 'const [h,u,p]=require("fs").readFileSync(0,"utf8").split("\n"),e=encodeURIComponent;if(!/^[A-Za-z0-9.-]+$/.test(h))throw new Error("that address looks wrong");process.stdout.write(`rtsp://${e(u)}:${e(p)}@${h}:554/stream1`)' | set_env ARIADNE_CAMERA_URL ;;
+    home) ask "Home Assistant broker address" ARIADNE_HA_MQTT_HOST; ask "Broker account name" ARIADNE_HA_MQTT_USER; ask_hidden "Broker password" ARIADNE_HA_MQTT_PASSWORD ;;
+    drive)
+      rclone listremotes | grep -qx 'ariadne:' || rclone config create ariadne drive scope drive
+      local id; read -rp "Id of the Drive folder that holds Inbox, Sliced and Done: " id; [[ $id =~ ^[A-Za-z0-9_-]{10,}$ ]] || die "that is not a folder id"
+      rclone lsf "ariadne:" --drive-root-folder-id "$id" --dirs-only | grep -qx 'Inbox/' || die "no Inbox folder there; nothing was changed"
+      echo ariadne | set_env ARIADNE_RCLONE_REMOTE; echo "$id" | set_env ARIADNE_DRIVE_ROOT_ID; echo rclone | set_env ARIADNE_STORAGE ;;
+    *) die "say which: connect printer, connect camera, connect home or connect drive" ;;
+  esac
+  node "$SRC/bin/ariadne.js" doctor || true
+}
+
+remove() {
+  systemctl --user disable --now ariadne-watcher.timer 2>/dev/null || true
+  local f; for f in service timer; do [ ! -f "$UNITS/ariadne-watcher.$f" ] || unlink "$UNITS/ariadne-watcher.$f"; done
+  systemctl --user daemon-reload 2>/dev/null || true
+  say "done     the timer is gone. Kept: $ENVF, $JOBS, $ORCA_DIR and any packages"
+}
+
+case ${1:-check} in
+  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; remove) remove ;;
+  *) die "use check, install, trial, connect or remove" ;;
+esac

@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, run, log } from '../src/util.js';
 import { loadConfig, liveProblems } from '../src/config.js';
+import { loadEnv } from '../src/envfile.js';
 import { Pipeline } from '../src/pipeline.js';
 import { PlateCheck, decode } from '../src/vision.js';
 import { Printer } from '../src/printer.js';
@@ -21,7 +22,7 @@ ariadne swapfile <file>            check a plate changer file and print its fing
 ariadne resume                     carry on after a stop
 ariadne status`;
 
-const cfg = loadConfig(), [cmd, sub, ...rest] = process.argv.slice(2);
+const cfg = loadConfig(loadEnv()), [cmd, sub, ...rest] = process.argv.slice(2);
 const plate = new PlateCheck(cfg);
 const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: cfg.mqtt.host ? new HomeAssistant(cfg.mqtt) : null });
 const PIC = /\.(jpe?g|png|bmp)$/i;

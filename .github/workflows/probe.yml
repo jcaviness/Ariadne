@@ -1,0 +1,16 @@
+name: Slicer probe
+on: { push: { branches: [claude/ariadne-pipeline-fix] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          curl -fsSL https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases/latest > r.json
+          jq -r '[.tag_name,.published_at,(.prerelease|tostring)]|@tsv' r.json
+          jq -r '.assets[]|[.name,.digest,.size,.browser_download_url]|@tsv' r.json
+          U=$(jq -r '.assets[]|select(.name|test("Linux_AppImage")and (test("aarch64|arm64")|not)and test("AppImage$"))|.browser_download_url' r.json | tail -1); echo "$U"
+          curl -fsSL -o o.AppImage "$U"; sha256sum o.AppImage; chmod +x o.AppImage; ./o.AppImage --appimage-extract >/dev/null
+          cat squashfs-root/AppRun; ls squashfs-root squashfs-root/bin | head -60; ls squashfs-root/resources/profiles/BBL
+          LD_LIBRARY_PATH=squashfs-root/bin:squashfs-root/lib ldd squashfs-root/bin/orca-slicer | grep 'not found' || true

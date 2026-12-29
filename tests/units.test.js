@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync } from 'node:fs';
+import { loadEnv } from '../src/envfile.js';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parseStl, checkMesh } from '../src/mesh.js';
@@ -116,4 +117,12 @@ test('the whole command in dry run: job in, sliced file out, nothing sent', asyn
   const cli = (...a) => execFileSync(process.execPath, ['bin/ariadne.js', ...a], { env, encoding: 'utf8' });
   cli('tick'); assert.ok(existsSync(join(box, 'Sliced', `${JOB.job_id}.gcode.3mf`)));
   const s = JSON.parse(cli('status')); assert.equal(s.mode, 'dry_run'); assert.ok(!/print|sent/i.test(s.jobs[JOB.job_id]) || /would|dry/i.test(JSON.stringify(s)), JSON.stringify(s));
+});
+test('settings file: taken as written, refused when others can read it', () => {
+  const d = tmp(), f = join(d, 'a.env');
+  writeFileSync(f, '# note\nARIADNE_MODE=dry_run\nARIADNE_X=a b$HOME#"\\=c\n', { mode: 0o600 });
+  const e = loadEnv({ ARIADNE_ENV_FILE: f, ARIADNE_MODE: 'live' });
+  assert.equal(e.ARIADNE_X, 'a b$HOME#"\\=c'); assert.equal(e.ARIADNE_MODE, 'live');
+  chmodSync(f, 0o644); assert.throws(() => loadEnv({ ARIADNE_ENV_FILE: f }), /chmod 600/);
+  assert.deepEqual(loadEnv({ ARIADNE_ENV_FILE: join(d, 'none'), A: '1' }), { ARIADNE_ENV_FILE: join(d, 'none'), A: '1' });
 });
