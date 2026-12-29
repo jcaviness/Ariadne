@@ -7,10 +7,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - run: |
-          curl -fsSL https://api.github.com/repos/OrcaSlicer/OrcaSlicer/releases/latest > r.json
-          jq -r '[.tag_name,.published_at,(.prerelease|tostring)]|@tsv' r.json
-          jq -r '.assets[]|[.name,.digest,.size,.browser_download_url]|@tsv' r.json
-          U=$(jq -r '.assets[]|select(.name|test("Linux_AppImage")and (test("aarch64|arm64")|not)and test("AppImage$"))|.browser_download_url' r.json | tail -1); echo "$U"
-          curl -fsSL -o o.AppImage "$U"; sha256sum o.AppImage; chmod +x o.AppImage; ./o.AppImage --appimage-extract >/dev/null
-          cat squashfs-root/AppRun; ls squashfs-root squashfs-root/bin | head -60; ls squashfs-root/resources/profiles/BBL
-          LD_LIBRARY_PATH=squashfs-root/bin:squashfs-root/lib ldd squashfs-root/bin/orca-slicer | grep 'not found' || true
+          curl -fsSL -o o.AppImage https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.5/OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.5.AppImage
+          echo "9b54233d2d9bea7f670a5a80db4b4c27c8368e9f07950832caf476ea811586d6  o.AppImage" | sha256sum -c
+          chmod +x o.AppImage; ./o.AppImage --appimage-extract >/dev/null; cd squashfs-root
+          echo ==ENV; cat libexec/orca-slicer-env; echo ==LIBEXEC; ls -R libexec | head -40
+          echo ==AV; find . -name 'libav*' -o -name 'libsw*' -o -name 'libwebkit*' | head -20; echo ==LIB; ls lib | head -80; find usr | head -30
+          echo ==LDD; bash libexec/orca-slicer-env ldd bin/orca-slicer | grep 'not found' || true
+          echo ==AFTER; sudo apt-get update -qq; sudo apt-get install -yqq --no-install-recommends libwebkit2gtk-4.1-0 libegl1 libopengl0 libsecret-1-0 libgstreamer-plugins-base1.0-0 libsoup-3.0-0 libwayland-server0 >/dev/null
+          bash libexec/orca-slicer-env ldd bin/orca-slicer | grep 'not found' || true
+          echo ==HELP; ./AppRun --help | head -90 || true
