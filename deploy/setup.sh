@@ -51,14 +51,15 @@ check() {
   if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then say "ok       timers run while logged out"; else say "needs    timers allowed while logged out"; fi
   if [ -f "$ENVF" ]; then say "found    $ENVF, mode $(sed -n 's/^ARIADNE_MODE=//p' "$ENVF")"; fi
   if systemctl --user cat ariadne-watcher.timer >/dev/null 2>&1; then say "found    ariadne timer: $(systemctl --user is-active ariadne-watcher.timer || true)"; fi
-  m=$( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain) 2>/dev/null | awk '{print $1}' | grep -iE 'ariadne|bambu|orca|print' | grep -viE '^cups|ariadne-watcher' | tr '\n' ' ' || true)
+  m=$( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain) 2>/dev/null | awk '{print $1}' | grep -iE '^(ariadne|bambu|orca|octoprint|klipper|moonraker)' | grep -v ariadne-watcher | tr '\n' ' ' || true)
   say "found    other printing services: ${m:-none}"
   return $bad
 }
 
 apt_add() { # only ever adds: refuses if apt would remove or upgrade anything
   local plan; plan=$(apt-get -s install --no-install-recommends --no-upgrade "$@") || die "apt cannot find: $*"
-  if grep -qE '^Remv|^Inst [^ ]+ \[' <<<"$plan"; then die "adding $* would change packages already here; nothing was installed"; fi
+  plan=$(grep -E '^Remv|^Inst [^ ]+ \[' <<<"$plan" | cut -d' ' -f1-4 || true)
+  [ -z "$plan" ] || die "adding $* would change packages already here, so nothing was installed:"$'\n'"$plan"
   # needrestart would otherwise restart running services after the install.
   local cmd=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends --no-upgrade "$@")
   if [ "$(id -u)" = 0 ]; then "${cmd[@]}"
