@@ -1,0 +1,115 @@
+// Real broker, real FTPS server and real tools on this machine. Off by default: ARIADNE_STANDINS=1 npm test
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import tls from 'node:tls';
+import { spawn, execFileSync } from 'node:child_process';
+import { writeFileSync, readFileSync, cpSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { Mqtt } from '../src/mqtt.js';
+import { Printer } from '../src/printer.js';
+import { HomeAssistant, discovery } from '../src/ha.js';
+import { decode } from '../src/vision.js';
+import { parseStl, checkMesh } from '../src/mesh.js';
+import { toStl } from '../src/slicer.js';
+import { readZip } from '../src/zip.js';
+import { packGcode } from '../src/gcode3mf.js';
+import { config, tmp } from './helpers.js';
+
+const on = process.env.ARIADNE_STANDINS === '1', opt = { skip: !on };
+const dir = tmp(), SERIAL = 'ZZTESTSERIAL', CODE = 'zz-test-code', kids = [];
+const [MQTTS, PLAIN, FTPS, PASV] = [28883, 21883, 20990, 21100];
+const wait = (p) => new Promise((r) => setTimeout(r, p));
+
+before(async () => {
+  if (!on) return;
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', `/CN=${SERIAL}`, '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
+  execFileSync('mosquitto_passwd', ['-b', '-c', join(dir, 'pw'), 'bblp', CODE]);
+  writeFileSync(join(dir, 'm.conf'), `per_listener_settings true\nuser ${userInfo().username}\nlistener ${MQTTS} 127.0.0.1\ncertfile ${dir}/cert.pem\nkeyfile ${dir}/key.pem\npassword_file ${dir}/pw\nallow_anonymous false\nlistener ${PLAIN} 127.0.0.1\nallow_anonymous true\n`);
+  kids.push(spawn('mosquitto', ['-c', join(dir, 'm.conf')], { stdio: 'ignore' }));
+  await wait(800);
+});
+after(() => kids.forEach((k) => k.kill()));
+
+const cfg = () => ({ host: '127.0.0.1', serial: SERIAL, accessCode: CODE, mqttPort: MQTTS, ftpsPort: FTPS, certSha256: '', urlPrefix: 'file:///sdcard/' });
+const report = { print: { gcode_state: 'IDLE', bed_temper: 23.5, nozzle_temper: 25, nozzle_diameter: '0.4', home_flag: 7, hms: [], print_error: 0, sdcard: true, ams: { ams: [{ tray: [{ id: '0', tray_type: 'PLA', tray_color: '333333FF' }, { id: '1' }] }] } } };
+
+async function fakePrinter() {
+  const c = await Mqtt.connect({ host: '127.0.0.1', port: MQTTS, username: 'bblp', password: CODE, clientId: 'fake-printer', tlsCheck: () => {} });
+  c.got = [];
+  c.on('message', (_t, p) => {
+    const m = JSON.parse(p); c.got.push(m);
+    if (m.pushing) c.publish(`device/${SERIAL}/report`, report);
+    if (m.print?.command === 'project_file') c.publish(`device/${SERIAL}/report`, { print: { subtask_name: m.print.subtask_name, gcode_state: 'RUNNING' } });
+  });
+  await c.subscribe(`device/${SERIAL}/request`);
+  return c;
+}
+
+test('printer status over the real protocol', opt, async () => {
+  const p = await fakePrinter();
+  const s = await new Printer(cfg()).status(); p.end();
+  assert.deepEqual([s.state, s.idle, s.nozzleMm, s.homed, s.trays[0]], ['IDLE', true, 0.4, true, { slot: 1, type: 'PLA', color: '333333FF' }]);
+  assert.ok(p.got.every((m) => !m.print));
+});
+test('another certificate is refused before the code is sent; a wrong code is refused', opt, async () => {
+  await assert.rejects(new Printer({ ...cfg(), serial: 'OTHER' }).status(), /certificate does not match/);
+  await assert.rejects(new Printer({ ...cfg(), accessCode: 'nope' }).status(), /refused|closed/);
+});
+test('upload and start: one file, one start command, right slot', opt, async () => {
+  const files = {}, srv = await ftpsServer(files), p = await fakePrinter();
+  try {
+    const data = packGcode('G90\nG1 X1\n');
+    const r = await new Printer(cfg()).startJob({ name: 'zz.gcode.3mf', data, title: 'ariadne-zz', slot: 2 });
+    const starts = p.got.filter((m) => m.print);
+    assert.equal(r.confirmed, true); assert.equal(starts.length, 1);
+    assert.deepEqual([starts[0].print.url, starts[0].print.ams_mapping, starts[0].print.param], ['file:///sdcard/zz.gcode.3mf', [1], 'Metadata/plate_1.gcode']);
+    assert.ok(files['zz.gcode.3mf'].equals(data));
+    await assert.rejects(new Printer({ ...cfg(), accessCode: 'nope' }).startJob({ name: 'zz2.gcode.3mf', data, title: 'zz2', slot: 1 }));
+    assert.equal(p.got.filter((m) => m.print).length, 1);
+  } finally { srv.forEach((s) => s.close()); p.end(); }
+});
+
+// Implicit FTPS in the printer's style: encrypted data channel that must reuse the control session.
+async function ftpsServer(files) {
+  const opts = { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')), maxVersion: 'TLSv1.2' };
+  let name, ctl;
+  const data = tls.createServer(opts, (s) => { const b = []; s.on('data', (d) => b.push(d)); s.on('end', () => { if (!s.isSessionReused()) return ctl.write('522 session reuse required\r\n'); files[name] = Buffer.concat(b); s.end(); ctl.write('226 done\r\n'); }); });
+  const main = tls.createServer(opts, (s) => {
+    ctl = s; s.write('220 ready\r\n'); s.on('error', () => {});
+    s.on('data', (d) => { for (const l of d.toString().split('\r\n').filter(Boolean)) {
+      const [c, a] = l.split(' ');
+      if (c === 'STOR') { name = a; s.write('150 go\r\n'); } else if (c === 'SIZE') s.write(`213 ${files[a].length}\r\n`);
+      else s.write({ USER: '331 pw\r\n', PASS: a === CODE ? '230 in\r\n' : '530 no\r\n', PASV: `227 ok (127,0,0,1,${PASV >> 8},${PASV & 255})\r\n` }[c] || '200 ok\r\n');
+    } });
+  });
+  data.setTicketKeys(main.getTicketKeys());
+  await Promise.all([new Promise((r) => main.listen(FTPS, r)), new Promise((r) => data.listen(PASV, r))]);
+  return [main, data];
+}
+test('Home Assistant: entities, state, picture, and buttons read once', opt, async () => {
+  const ha = new HomeAssistant({ host: '127.0.0.1', port: PLAIN }), seen = {};
+  await ha.publish({ print_status: 'idle' }, Buffer.from([0xff, 0xd8, 1]));
+  const c = await Mqtt.connect({ host: '127.0.0.1', port: PLAIN, clientId: 'hass' });
+  c.on('message', (t, p) => { seen[t] = p; });
+  await c.subscribe('#'); await wait(300);
+  assert.equal(Object.keys(seen).filter((t) => t.startsWith('homeassistant/')).length, Object.keys(discovery()).length);
+  assert.equal(JSON.parse(seen['ariadne/state']).print_status, 'idle'); assert.equal(seen['ariadne/plate.jpg'].length, 3);
+  await c.publish('ariadne/cmd/resume', 'PRESS', { retain: true }); await wait(100);
+  assert.deepEqual(await ha.takeCommands(), { resume: 'PRESS' });
+  assert.deepEqual(await ha.takeCommands(), {});
+  c.end();
+});
+
+test('picture decoding, and no camera address in the error', opt, async () => {
+  const f = join(dir, 'p.jpg'); execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360', '-frames:v', '1', f]);
+  assert.equal((await decode(f)).length, 320 * 180 * 3);
+  assert.equal((await decode(readFileSync(f))).length, 320 * 180 * 3);
+  await assert.rejects(decode('rtsp://user:hunter2@127.0.0.1:9/x', { timeoutMs: 8000 }), (e) => !/hunter2/.test(e.message));
+});
+
+test('the spinning top becomes a sound mesh', opt, async () => {
+  const c = config(), work = tmp(); cpSync(new URL('./fixtures/spinning_top.scad', import.meta.url), join(work, 't.scad'));
+  const m = checkMesh(parseStl(readFileSync(await toStl(join(work, 't.scad'), work, c))));
+  assert.equal(m.ok, true, JSON.stringify(m)); assert.ok(readZip(packGcode('G90')).has('Metadata/plate_1.gcode'));
+});

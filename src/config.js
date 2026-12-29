@@ -1,0 +1,64 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const bool = (v, d) => (v === undefined || v === '' ? d : /^(1|true|yes|on)$/i.test(v));
+const num = (v, d) => {
+  if (v === undefined || v === '') return d;
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new Error(`Not a number: ${v}`);
+  return n;
+};
+
+// All site-specific values come from the environment (systemd EnvironmentFile). This repo is public:
+// no address, serial, user name or code is ever a default here.
+export function loadConfig(env = process.env) {
+  const stateDir = env.ARIADNE_STATE_DIR || join(env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'ariadne');
+  const mode = env.ARIADNE_MODE || 'dry_run';
+  if (!['dry_run', 'live'].includes(mode)) throw new Error('ARIADNE_MODE must be dry_run or live');
+  const cfg = {
+    mode, stateDir,
+    storage: {
+      kind: env.ARIADNE_STORAGE || 'rclone',
+      remote: env.ARIADNE_RCLONE_REMOTE || '',
+      rootFolderId: env.ARIADNE_DRIVE_ROOT_ID || '',
+      dir: env.ARIADNE_LOCAL_DIR || '',
+    },
+    printer: {
+      host: env.ARIADNE_PRINTER_HOST || '',
+      serial: env.ARIADNE_PRINTER_SERIAL || '',
+      accessCode: env.ARIADNE_PRINTER_ACCESS_CODE || '',
+      mqttPort: num(env.ARIADNE_PRINTER_MQTT_PORT, 8883),
+      ftpsPort: num(env.ARIADNE_PRINTER_FTPS_PORT, 990),
+      certSha256: (env.ARIADNE_PRINTER_CERT_SHA256 || '').replace(/:/g, '').toLowerCase(),
+      urlPrefix: env.ARIADNE_PRINTER_URL_PREFIX || 'file:///sdcard/',
+    },
+    camera: { url: env.ARIADNE_CAMERA_URL || '', samples: num(env.ARIADNE_CAMERA_SAMPLES, 3), gapMs: num(env.ARIADNE_CAMERA_GAP_MS, 1500) },
+    cycler: {
+      enabled: bool(env.ARIADNE_CYCLER_ENABLED, false),
+      gcodeFile: env.ARIADNE_CYCLER_GCODE || '',
+      gcodeSha256: (env.ARIADNE_CYCLER_GCODE_SHA256 || '').toLowerCase(),
+      timeoutMin: num(env.ARIADNE_CYCLER_TIMEOUT_MIN, 10),
+    },
+    slicer: {
+      bin: env.ARIADNE_SLICER_BIN || 'orca-slicer',
+      profilesDir: env.ARIADNE_SLICER_PROFILES || '',
+      openscad: env.ARIADNE_OPENSCAD_BIN || 'openscad',
+      timeoutMs: num(env.ARIADNE_SLICER_TIMEOUT_MS, 600000),
+    },
+    limits: { nozzle: num(env.ARIADNE_NOZZLE_MM, 0.4), bedCoolC: num(env.ARIADNE_BED_COOL_C, 35) },
+    mqtt: {
+      host: env.ARIADNE_HA_MQTT_HOST || '', port: num(env.ARIADNE_HA_MQTT_PORT, 1883),
+      username: env.ARIADNE_HA_MQTT_USER || '', password: env.ARIADNE_HA_MQTT_PASSWORD || '',
+    },
+  };
+  return cfg;
+}
+
+// What still blocks live printing, in plain words. Empty means nothing does.
+export function liveProblems(cfg, { visionReady }) {
+  const p = [];
+  if (!cfg.printer.host || !cfg.printer.serial || !cfg.printer.accessCode) p.push('printer address, serial or access code is missing');
+  if (!cfg.camera.url) p.push('plate camera address is missing');
+  if (!visionReady) p.push('plate check has not been proven on real pictures');
+  return p;
+}

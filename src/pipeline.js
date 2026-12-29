@@ -1,0 +1,227 @@
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { log, readJson, writeJsonAtomic } from './util.js';
+import { parseJob } from './job.js';
+import { prepare } from './slicer.js';
+import { printerReady } from './gate.js';
+import { checkSwapGcode, packGcode, sha256 } from './gcode3mf.js';
+import { liveProblems } from './config.js';
+
+const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, cycledFor: null, occupiedAt: null, alert: '', tries: 0 };
+const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
+
+export class Pipeline {
+  constructor(cfg, { store, printer, plate, ha = null, prepareJob = prepare, now = Date.now }) {
+    Object.assign(this, { cfg, store, printer, plate, ha, prepareJob, now });
+    this.path = join(cfg.stateDir, 'state.json');
+    this.state = { ...EMPTY, ...readJson(this.path, {}) };
+    this.messages = [];
+  }
+
+  save() { writeJsonAtomic(this.path, this.state); }
+  say(event, data) { this.messages.push({ event, ...data }); log(event, data); }
+  alert(text) { if (this.state.alert !== text) { this.state.alert = text; this.say('alert', { text }); } }
+  hold(why) { this.state.hold = { why, at: new Date(this.now()).toISOString() }; this.alert(`Stopped: ${why}. Press Resume once it is sorted.`); this.save(); }
+  resume() {
+    // A print we lost track of is never started again by itself.
+    for (const j of Object.values(this.state.jobs)) if (j.phase === 'printing') j.phase = 'failed';
+    Object.assign(this.state, { hold: null, active: null, cycledFor: null, occupiedAt: null, alert: '', tries: 0 });
+    this.save(); this.say('resumed', {});
+  }
+  setPlates(n) { if (!Number.isInteger(n) || n < 0 || n > 10) throw new Error('plates must be 0 to 10'); this.state.plates = n; this.save(); }
+
+  // One pass. The timer calls this every two minutes; everything it needs to remember is on disk.
+  async tick() {
+    if (this.ha) await this.commands();
+    let status = null;
+    if (this.cfg.printer.host) {
+      try { status = await this.printer.status(); } catch (e) { this.say('printer_unreachable', { error: e.message }); }
+    }
+    let plate = null;
+    try {
+      if (this.state.active) await this.follow(status);
+      await this.intake();
+      if (!this.state.active) plate = await this.next(status);
+    } finally {
+      this.save();
+      if (this.ha) await this.publish(status, plate);
+    }
+    return { status, plate, state: this.state, messages: this.messages };
+  }
+
+  async commands() {
+    try {
+      const c = await this.ha.takeCommands();
+      if (c.plates !== undefined && /^\d+(\.0)?$/.test(c.plates)) this.setPlates(Math.min(10, Number(c.plates)));
+      if (c.plate_cleared !== undefined) this.plate.forgetLastPrint();
+      if (c.resume !== undefined) this.resume();
+    } catch (e) { this.say('home_assistant_unreachable', { error: e.message }); }
+  }
+
+  // Keep track of whatever we last sent to the printer.
+  async follow(status) {
+    const a = this.state.active;
+    if (!status) { this.alert('The printer cannot be reached while a job should be running.'); return; }
+    if (status.job !== a.title) {
+      if (this.now() - a.at > 3 * 60000) this.hold(`the printer is not running the ${a.type === 'cycle' ? 'plate swap' : 'print'} it was sent`);
+      return;
+    }
+    if (RUNNING.includes(status.state)) {
+      if (status.state === 'PAUSE') this.alert('The printer is paused.');
+      else if (a.type === 'cycle' && this.now() - a.at > this.cfg.cycler.timeoutMin * 60000) this.hold('the plate swap is taking too long');
+      return;
+    }
+    if (status.state !== 'FINISH') {
+      // IDLE can appear for a moment before a new job starts.
+      if (status.state === 'IDLE' && this.now() - a.at < 3 * 60000) return;
+      if (a.type === 'print') this.state.jobs[a.jobId].phase = 'failed';
+      this.hold(a.type === 'cycle' ? 'the plate swap did not finish' : `print ${a.jobId} did not finish`);
+      return;
+    }
+    if (a.type === 'cycle') { this.state.cycledFor = a.jobId; this.state.active = null; this.plate.forgetLastPrint(); this.say('plate_swapped', { plates: this.state.plates }); return; }
+    const job = this.state.jobs[a.jobId];
+    job.phase = 'done'; job.finishedAt = new Date(this.now()).toISOString();
+    Object.assign(this.state, { active: null, cycledFor: null, occupiedAt: null, alert: '' });
+    this.save();
+    await this.plate.rememberFinishedPrint();
+    await this.archive(a.jobId);
+    this.say('print_done', { job: a.jobId });
+  }
+
+  async archive(id) {
+    const job = this.state.jobs[id];
+    for (const f of [...(job.files || [])]) {
+      try { await this.store.archive(f, id); job.files = job.files.filter((x) => x !== f); this.save(); } catch (e) { this.say('archive_failed', { job: id, error: e.message }); }
+    }
+  }
+
+  // Read new jobs, check them, slice them, and put the result in Sliced.
+  async intake() {
+    let files;
+    try { files = await this.store.list('Inbox'); } catch (e) { this.alert('The print inbox cannot be read.'); this.say('inbox_unreadable', { error: e.message }); return; }
+    for (const f of files.filter((x) => /\.json$/i.test(x.name))) {
+      try { await this.take(f, files); } catch (e) { this.say('job_error', { file: f.name, error: e.message }); }
+    }
+  }
+
+  async take(f, files) {
+    const raw = await this.store.read('Inbox', f), parsed = parseJob(raw.toString('utf8'));
+    if (!parsed.ok) {
+      const key = parsed.id && /^[\w-]{1,64}$/.test(parsed.id) ? parsed.id : `bad-${sha256(raw).slice(0, 8)}`;
+      if (this.state.jobs[key]?.hash === sha256(raw)) return;
+      this.state.jobs[key] = { hash: sha256(raw), phase: 'rejected', errors: parsed.errors };
+      this.alert(`Job ${key} was rejected: ${parsed.errors[0]}.`);
+      return;
+    }
+    const job = parsed.job, src = files.find((x) => x.name === job.source_file), id = job.job_id, known = this.state.jobs[id];
+    if (!src) { if (!known) this.say('waiting_for_file', { job: id }); return; }
+    const source = await this.store.read('Inbox', src), hash = sha256(Buffer.concat([raw, source]));
+    if (known?.phase === 'printing' || this.state.active?.jobId === id) return;
+    if (known && known.hash === hash) return;
+    if (known?.phase === 'done') { this.alert(`Job ${id} was already printed. Give a new job its own number.`); known.hash = hash; return; }
+    const work = join(this.cfg.stateDir, 'jobs', id);
+    mkdirSync(work, { recursive: true });
+    const local = join(work, `source${/\.scad$/i.test(job.source_file) ? '.scad' : '.stl'}`);
+    writeFileSync(local, source);
+    this.say('slicing', { job: id });
+    let r;
+    try { r = await this.prepareJob(job, local, work, this.cfg); } catch (e) {
+      // A missing slicer or profile is a setup fault, not the job's. Leave the job alone and try again next time.
+      if (/could not start|ENOENT|profile not found/.test(e.message)) { this.alert('The slicer is not set up on this machine, so jobs cannot be prepared.'); this.say('setup_error', { error: e.message }); return; }
+      r = { ok: false, stage: 'prepare', errors: [e.message] };
+    }
+    const report = { job_id: id, part_name: job.part_name, ok: r.ok, stage: r.stage, errors: r.errors, mesh: r.mesh, sliced: r.sliced && { minutes: r.sliced.minutes, layers: r.sliced.layers, grams: r.sliced.grams }, source_sha256: sha256(source), at: new Date(this.now()).toISOString() };
+    if (r.file && r.ok) await this.store.put('Sliced', `${id}.gcode.3mf`, readFileSync(r.file));
+    await this.store.put('Sliced', `${id}.slice_report.json`, Buffer.from(JSON.stringify(report, null, 2)));
+    const files2 = [f, src];
+    if (!r.ok) { this.state.jobs[id] = { hash, phase: 'rejected', errors: r.errors, files: files2 }; this.alert(`Job ${id} was rejected: ${r.errors[0]}.`); return; }
+    this.state.jobs[id] = { hash, phase: job.mode === 'dry_run_fallback' ? 'dry_run_ok' : 'ready', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, since: this.now() };
+    this.save();
+    this.say('sliced', { job: id, minutes: r.sliced?.minutes, mode: job.mode });
+  }
+
+  // Decide the next move for the oldest ready job: print, swap the plate, wait, or stop.
+  async next(status) {
+    const s = this.state;
+    const entry = Object.entries(s.jobs).filter(([, j]) => j.phase === 'ready' || (this.cfg.mode !== 'live' && j.phase === 'dry_run_ok')).sort((a, b) => a[1].since - b[1].since)[0];
+    if (s.hold || !entry) return null;
+    const [id, j] = entry;
+    if (!status) { this.alert(`Job ${id} is ready, but the printer cannot be reached.`); return null; }
+    const ready = printerReady(status, j.job, this.cfg.limits);
+    if (ready.block.length) { this.alert(`Job ${id} is waiting: ${ready.block[0]}.`); return null; }
+    if (ready.wait.length) { this.say('waiting', { job: id, why: ready.wait[0] }); return null; }
+
+    const plate = await this.plate.check({ useLastPrint: s.cycledFor !== id });
+    this.say('plate_check', { job: id, verdict: plate.verdict, why: plate.why });
+    if (this.cfg.mode !== 'live') {
+      this.say('would', { job: id, action: { clear: 'print', occupied: 'swap the plate, then check again', unknown: 'wait and alert' }[plate.verdict] });
+      return plate;
+    }
+    const problems = liveProblems(this.cfg, { visionReady: this.plate.ready });
+    if (problems.length) { this.alert(`Not printing yet: ${problems[0]}.`); return plate; }
+    if (plate.verdict === 'clear') { s.occupiedAt = null; await this.print(id, j); return plate; }
+    if (s.cycledFor === id) { this.hold(`the new plate did not pass the check (${plate.why})`); return plate; }
+    if (plate.verdict !== 'occupied') { s.occupiedAt = null; this.alert(`Job ${id} is waiting: ${plate.why}.`); return plate; }
+    // Seen twice, at least a minute apart, so a hand or a shadow never dumps a plate.
+    if (!s.occupiedAt) { s.occupiedAt = this.now(); return plate; }
+    if (this.now() - s.occupiedAt >= 60000) await this.cycle(id, status);
+    return plate;
+  }
+
+  title(id) { return `ariadne-${id}-${this.now().toString(36)}`; }
+
+  async send(active, name, data, extra) {
+    const s = this.state;
+    let sent = false;
+    try {
+      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, onSent: () => { sent = true; s.active = active; s.tries = 0; if (active.type === 'cycle') s.plates -= 1; this.save(); } });
+      if (!r.confirmed) this.say('not_confirmed_yet', { job: active.jobId, type: active.type });
+      return true;
+    } catch (e) {
+      this.say('send_failed', { job: active.jobId, type: active.type, sent, error: e.message });
+      // Once the start command is out, never send again: follow() finds out what the printer did.
+      if (!sent && ++s.tries >= 3) this.hold('the printer would not take the job three times');
+      return sent;
+    }
+  }
+
+  async print(id, j) {
+    const data = existsSync(j.file) ? readFileSync(j.file) : Buffer.alloc(0);
+    if (sha256(data) !== j.fileSha) { this.hold(`the sliced file for ${id} changed`); return; }
+    if (await this.send({ type: 'print', jobId: id, title: this.title(id), at: this.now() }, `${id}.gcode.3mf`, data, { slot: j.job.ams_lite.target_slot })) {
+      j.phase = 'printing'; this.state.alert = ''; this.save(); this.say('print_started', { job: id });
+    }
+  }
+
+  swapFile() {
+    const c = this.cfg.cycler;
+    if (!c.enabled) return { why: 'the plate changer is not switched on' };
+    if (!c.gcodeFile || !existsSync(c.gcodeFile)) return { why: 'the plate changer file is missing' };
+    const text = readFileSync(c.gcodeFile, 'utf8');
+    if (sha256(text) !== c.gcodeSha256) return { why: 'the plate changer file is not the approved one' };
+    const v = checkSwapGcode(text);
+    return v.ok ? { text } : { why: `the plate changer file is not safe: ${v.errors[0]}` };
+  }
+
+  async cycle(id, status) {
+    const swap = this.swapFile();
+    if (swap.why) return this.alert(`Job ${id} is waiting: the plate is not clear and ${swap.why}.`);
+    if (this.state.plates < 1) return this.alert(`Job ${id} is waiting: the plate is not clear and there are no spare plates left.`);
+    if (!status.homed) return this.alert(`Job ${id} is waiting: the plate is not clear and the printer has lost its position, so a swap is not safe.`);
+    this.state.occupiedAt = null;
+    if (await this.send({ type: 'cycle', jobId: id, title: this.title('swap'), at: this.now() }, 'ariadne-swap.gcode.3mf', packGcode(swap.text), { tray: false })) this.say('swap_started', { plates: this.state.plates });
+  }
+
+  async publish(status, plate) {
+    const s = this.state, slot = (n) => { const t = status?.trays.find((x) => x.slot === n); return t ? (t.type || 'Empty') : 'Unknown'; };
+    const ready = Object.values(s.jobs).filter((j) => j.phase === 'ready').length;
+    const view = {
+      print_status: status ? status.state.toLowerCase() : 'offline', progress: status?.progress ?? 0, job: status?.job || 'None', remaining: status?.remainingMin ?? 0,
+      bed: status?.bedC ?? null, nozzle: status?.nozzleC ?? null, nozzle_mm: status?.nozzleMm ?? null,
+      slot_1: slot(1), slot_2: slot(2), slot_3: slot(3), slot_4: slot(4), plates: s.plates,
+      ariadne: s.hold ? 'stopped' : s.active ? (s.active.type === 'cycle' ? 'swapping plate' : 'printing') : ready ? 'waiting' : 'idle',
+      alert: (s.alert || 'None').slice(0, 250), plate: plate?.verdict || 'not checked',
+    };
+    try { await this.ha.publish(view, await this.plate.jpeg?.()); } catch (e) { this.say('home_assistant_unreachable', { error: e.message }); }
+  }
+}

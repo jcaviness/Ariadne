@@ -1,2 +1,57 @@
 # Ariadne
-Bambu Lab A1 Mini + AMS Lite + PlateCycler C1M 3D printing pipeline
+
+Prints jobs on a Bambu Lab A1 mini by itself. A job lands in a Drive folder, gets checked and sliced, and prints once a camera shows the plate is clear. If the plate is not clear, the PlateCycler C1M swaps it and the job prints on the new one.
+
+No cloud printing, no outside AI and no npm packages. It needs Node 20+, `ffmpeg`, `openscad`, `rclone` and OrcaSlicer.
+
+## What happens on each pass
+
+A systemd timer runs `ariadne tick` every two minutes.
+
+1. Follow the print or plate swap already under way.
+2. Read new jobs from `Inbox`, check them, slice them, and save the result in `Sliced`.
+3. Check the printer: idle, no errors, bed cool, right nozzle, right filament in the slot.
+4. Look at the plate with the camera.
+
+| Plate looks | What Ariadne does |
+| --- | --- |
+| clear | prints |
+| not clear, seen twice | swaps the plate once, looks again, then prints on the new one |
+| unsure, dark, camera moved or offline | nothing; it waits and sends an alert |
+| still not clear after a swap | stops until someone presses Resume |
+
+It never swaps while a print is running or paused, with a warm bed, with no plates left, with a changed swap file, or when the printer has lost its position. Homing onto a finished part would crash the nozzle, so that last one always needs a person.
+
+A start command is sent once. If the reply is lost, Ariadne watches what the printer does and never sends it again.
+
+## Set up
+
+```sh
+git clone https://github.com/jcaviness/Ariadne ~/ariadne
+mkdir -p ~/.config/ariadne ~/.config/systemd/user
+install -m 600 ~/ariadne/config/ariadne.env.example ~/.config/ariadne/ariadne.env   # then fill it in
+cp ~/ariadne/deploy/systemd/ariadne-watcher.* ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now ariadne-watcher.timer
+```
+
+`ariadne doctor` says what works and what is missing. It sends nothing that heats or moves the printer.
+
+### Teach it the plate
+
+1. Take at least 3 pictures of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the picture, 0 to 1.
+2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament and the smallest part you print).
+3. `ariadne plate prove check`. One part mistaken for a clear plate fails it, and live printing stays off until it passes.
+
+Pictures from the printer's own camera, with names starting `printer`, can be added the same way as a second view.
+
+### Turn on the plate changer
+
+Save the maker's swap G-code on the server, run `ariadne swapfile <file>`, and put the fingerprint it prints in the env file. Watch the first swap in person. Then set `ariadne plates <number>`.
+
+## Not built
+
+Nothing watches for a failed print while it runs. The printer's own detection still applies.
+
+## Tests
+
+`npm test` uses a pretend printer and drawn camera pictures. `ARIADNE_STANDINS=1 npm test` also runs a real MQTT broker and FTPS server on this machine.

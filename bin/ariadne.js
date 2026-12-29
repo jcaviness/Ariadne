@@ -1,0 +1,93 @@
+#!/usr/bin/env node
+import { readdirSync, readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { acquireLock, run, log } from '../src/util.js';
+import { loadConfig, liveProblems } from '../src/config.js';
+import { Pipeline } from '../src/pipeline.js';
+import { PlateCheck, decode } from '../src/vision.js';
+import { Printer } from '../src/printer.js';
+import { HomeAssistant } from '../src/ha.js';
+import { openStore } from '../src/storage.js';
+import { buildSettings } from '../src/slicer.js';
+import { checkSwapGcode, sha256 } from '../src/gcode3mf.js';
+
+const HELP = `ariadne tick                       one pass (the timer runs this)
+ariadne doctor                     what works and what is still missing; sends nothing that moves or heats
+ariadne plate reference <view> <picture...> [--corners x,y x,y x,y x,y]
+ariadne plate prove <folder>       folder has clear/ and occupied/, file names start with the view name
+ariadne plate check                look at the plate now
+ariadne plates <0-10>              spare plates in the changer
+ariadne swapfile <file>            check a plate changer file and print its fingerprint
+ariadne resume                     carry on after a stop
+ariadne status`;
+
+const cfg = loadConfig(), [cmd, sub, ...rest] = process.argv.slice(2);
+const plate = new PlateCheck(cfg);
+const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: cfg.mqtt.host ? new HomeAssistant(cfg.mqtt) : null });
+const PIC = /\.(jpe?g|png|bmp)$/i;
+
+async function doctor() {
+  let bad = 0;
+  const step = async (name, fn) => {
+    try { const r = await fn(); console.log(`ok    ${name}${r ? `: ${r}` : ''}`); } catch (e) { bad++; console.log(`needs ${name}: ${e.message}`); }
+  };
+  const must = (v, m) => { if (!v) throw new Error(m); };
+  await step('print folder', async () => `${(await openStore(cfg).list('Inbox')).length} files in Inbox`);
+  await step('model converter', async () => { await run(cfg.slicer.openscad, ['--version'], { timeoutMs: 20000 }); });
+  await step('slicer', async () => { await run(cfg.slicer.bin, ['--help'], { timeoutMs: 60000 }); });
+  await step('slicer profiles', async () => { for (const type of ['PLA', 'PETG']) buildSettings(cfg.slicer.profilesDir, { filament: { type } }); });
+  await step('printer', async () => { must(cfg.printer.host && cfg.printer.serial && cfg.printer.accessCode, 'address, serial or access code not set'); const s = await new Printer(cfg.printer).status(); return `${s.state}, nozzle ${s.nozzleMm}, slots ${s.trays.map((t) => t.type || 'empty').join('/')}, position ${s.homed ? 'known' : 'not known'}`; });
+  await step('plate camera', async () => { must(cfg.camera.url, 'address not set'); await decode(cfg.camera.url); });
+  await step('plate check', async () => { must(plate.ready, 'not proven on real pictures yet'); const r = await plate.check(); return `${r.verdict} (${r.why})`; });
+  await step('plate changer', async () => {
+    must(cfg.cycler.enabled, 'switched off'); must(existsSync(cfg.cycler.gcodeFile), 'swap file missing');
+    const t = readFileSync(cfg.cycler.gcodeFile, 'utf8'), c = checkSwapGcode(t);
+    must(sha256(t) === cfg.cycler.gcodeSha256, 'swap file is not the approved one'); must(c.ok, c.errors[0]);
+  });
+  await step('Home Assistant', async () => { must(cfg.mqtt.host, 'address not set'); (await new HomeAssistant(cfg.mqtt).connect()).end(); });
+  console.log(`mode  ${cfg.mode}`);
+  for (const p of liveProblems(cfg, { visionReady: plate.ready })) console.log(`blocks live printing: ${p}`);
+  return bad ? 1 : 0;
+}
+
+async function plateCommand() {
+  if (sub === 'reference') {
+    const cut = rest.indexOf('--corners'), files = rest.slice(1, cut < 0 ? undefined : cut);
+    const corners = cut < 0 ? undefined : rest.slice(cut + 1).map((c) => c.split(',').map(Number));
+    if (corners && (corners.length !== 4 || corners.flat().some((v) => !(v >= 0 && v <= 1)))) throw new Error('give four corners as x,y between 0 and 1');
+    if (!files.length || !['plate', 'printer'].includes(rest[0])) throw new Error('usage: plate reference <plate|printer> <picture...>');
+    for (const f of files) plate.addReference(rest[0], await decode(f), corners);
+    console.log(`${files.length} reference pictures added. Run "plate prove" next.`);
+  } else if (sub === 'prove') {
+    const samples = [];
+    for (const label of ['clear', 'occupied']) for (const f of readdirSync(join(rest[0], label)).filter((x) => PIC.test(x))) {
+      samples.push({ name: f, label, view: f.startsWith('printer') ? 'printer' : 'plate', img: await decode(join(rest[0], label, f)) });
+    }
+    const r = plate.prove(samples);
+    for (const x of r.report) console.log(`${x.label.padEnd(9)} read as ${x.verdict.padEnd(9)} ${x.name}  ${x.why}`);
+    console.log(r.ok ? 'Plate check is proven.' : `Not proven: ${r.problems.join('; ')}`);
+    return r.ok ? 0 : 1;
+  } else if (sub === 'check') console.log(JSON.stringify(await plate.check()));
+  else throw new Error('usage: plate reference|prove|check');
+  return 0;
+}
+
+async function main() {
+  if (cmd === 'swapfile') { const t = readFileSync(sub, 'utf8'), c = checkSwapGcode(t); console.log(c.ok ? `ok ${sha256(t)}` : c.errors.join('\n')); return c.ok ? 0 : 1; }
+  if (!['tick', 'doctor', 'plate', 'plates', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
+  const release = acquireLock(join(cfg.stateDir, 'lock'));
+  if (!release) { log('already_running'); return 0; }
+  try {
+    if (cmd === 'tick') { await pipeline().tick(); return 0; }
+    if (cmd === 'doctor') return await doctor();
+    if (cmd === 'plate') return await plateCommand();
+    const p = pipeline();
+    if (cmd === 'plates') p.setPlates(Number(sub));
+    if (cmd === 'resume') p.resume();
+    const { jobs, ...s } = p.state;
+    console.log(JSON.stringify({ mode: cfg.mode, ...s, jobs: Object.fromEntries(Object.entries(jobs).map(([k, j]) => [k, j.phase])) }, null, 2));
+    return 0;
+  } finally { release(); }
+}
+
+main().then((c) => process.exit(c), (e) => { log('failed', { error: e.message }); process.exit(1); });

@@ -1,0 +1,26 @@
+# Home Assistant package. The sensors, buttons and picture arrive by themselves over MQTT; this only adds the alert.
+# Set your own notify service in the last lines.
+automation:
+  - id: ariadne_needs_attention
+    alias: Ariadne needs attention
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: sensor.ariadne_alert
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.to_state.state not in ['None', 'unknown', 'unavailable'] and trigger.from_state is not none and trigger.to_state.state != trigger.from_state.state }}"
+      # Overnight only a stop is worth a buzz.
+      - condition: or
+        conditions:
+          - condition: time
+            after: "07:00:00"
+            before: "22:00:00"
+          - condition: state
+            entity_id: sensor.ariadne_status
+            state: stopped
+    actions:
+      - action: notify.notify
+        data:
+          title: 3D printer
+          message: "{{ states('sensor.ariadne_alert') }}"

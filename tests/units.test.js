@@ -1,0 +1,119 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { parseStl, checkMesh } from '../src/mesh.js';
+import { parseJob } from '../src/job.js';
+import { readZip, writeZip } from '../src/zip.js';
+import { inspectSliced, checkSwapGcode } from '../src/gcode3mf.js';
+import { buildSettings, flattenProfile, toStl } from '../src/slicer.js';
+import { LocalStore, RcloneStore } from '../src/storage.js';
+import { loadConfig, liveProblems } from '../src/config.js';
+import { discovery } from '../src/ha.js';
+import { tmp, config, JOB } from './helpers.js';
+
+// A cube as STL text. Options break it in one way each.
+export function cube({ s = 10, z = 0, flip = false, drop = 0 } = {}) {
+  const v = [[0, 0, 0], [s, 0, 0], [s, s, 0], [0, s, 0], [0, 0, s], [s, 0, s], [s, s, s], [0, s, s]].map(([a, b, c]) => [a, b, c + z]);
+  let f = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]];
+  if (flip) f = f.map(([a, b, c]) => [a, c, b]);
+  return Buffer.from(`solid c\n${f.slice(drop).map((t) => `facet normal 0 0 0\nouter loop\n${t.map((i) => `vertex ${v[i].join(' ')}`).join('\n')}\nendloop\nendfacet`).join('\n')}\nendsolid c\n`);
+}
+const mesh = (o) => checkMesh(parseStl(cube(o)));
+
+test('mesh checks', () => {
+  assert.deepEqual([mesh().ok, mesh().size], [true, [10, 10, 10]]);
+  assert.match(mesh({ drop: 1 }).errors[0], /watertight/);
+  assert.match(mesh({ flip: true }).errors[0], /inside out/);
+  assert.match(mesh({ z: 3 }).errors[0], /not on the plate/);
+  assert.match(mesh({ s: 181 }).errors[0], /over the 180/);
+  assert.throws(() => parseStl(Buffer.from('hello')), /valid STL/);
+});
+
+test('job files are checked', () => {
+  assert.equal(parseJob(JSON.stringify(JOB)).ok, true);
+  for (const bad of [{ job_id: '../x' }, { source_file: '../a.stl' }, { source_file: 'a.exe' }, { mode: 'now' }, { filament: {} }, { ams_lite: { target_slot: 9 } }, { layer_height_mm: 2 }, { infill_pct: 200 }]) assert.equal(parseJob(JSON.stringify({ ...JOB, ...bad })).ok, false, JSON.stringify(bad));
+  assert.equal(parseJob('{').ok, false); assert.equal(parseJob('null').ok, false);
+});
+
+test('zip files round-trip and a cut file is refused', () => {
+  const z = writeZip([['a.txt', 'one'], ['b/c.bin', Buffer.alloc(5000, 1)]]);
+  assert.equal(readZip(z).get('a.txt')().toString(), 'one'); assert.equal(readZip(z).get('b/c.bin')().length, 5000);
+  assert.throws(() => readZip(z.subarray(0, z.length - 30)));
+});
+
+const head = '; printer_model = Bambu Lab A1 mini\n; nozzle_diameter = 0.4\n; filament_type = PLA\n; model printing time: 9m; total estimated time: 1h 5m 0s\n; total layer number: 40\nM104 S220\nM140 S60\nG1 X10 E1\n';
+const sliced = (t) => inspectSliced(writeZip([['Metadata/plate_1.gcode', t]]), { filament: 'PLA', nozzle: 0.4 });
+test('sliced files are checked', () => {
+  const good = sliced(head); assert.deepEqual([good.ok, good.minutes, good.layers], [true, 65, 40]);
+  for (const [a, b, re] of [['A1 mini', 'P1S', /not the A1 mini/], ['= 0.4', '= 0.6', /nozzle size/], ['= PLA', '= ABS', /job needs PLA/], ['S220', 'S350', /nozzle temp/], ['S60', 'S110', /bed temp/], ['G1 X10 E1', '', /prints nothing/]]) assert.match(sliced(head.replace(a, b)).errors.join(), re);
+  assert.equal(inspectSliced(Buffer.from('G28\n'), { filament: 'PLA', nozzle: 0.4 }).ok, false);
+});
+
+test('swap files that heat, home, extrude or leave the printer are refused', () => {
+  const ok = 'G90\nG1 Z180\nG1 X-10\nG1 Y180\nG1 Y0\n';
+  assert.equal(checkSwapGcode(ok).ok, true);
+  for (const bad of ['G28', 'M104 S200', 'M190 S60', 'G1 X5 E3', 'G1 Z250', 'M502']) assert.equal(checkSwapGcode(ok + bad).ok, false, bad);
+  assert.equal(checkSwapGcode('; nothing\n').ok, false);
+});
+
+export function fakeProfiles() {
+  const d = tmp();
+  for (const [k, n, x] of [['machine', 'Bambu Lab A1 mini 0.4 nozzle', { printer_model: 'Bambu Lab A1 mini' }], ['process', '0.20mm Standard @BBL A1M', {}], ['filament', 'Bambu PLA Basic @BBL A1M', { filament_type: ['PLA'] }], ['filament', 'Generic PETG @BBL A1M', { filament_type: ['PETG'] }]]) {
+    mkdirSync(join(d, k), { recursive: true });
+    writeFileSync(join(d, k, 'base.json'), JSON.stringify({ name: `${k}_base`, a: '1', b: '1' }));
+    writeFileSync(join(d, k, `${n.replace(/\W/g, '_')}.json`), JSON.stringify({ name: n, inherits: `${k}_base`, b: '2', ...x }));
+  }
+  return d;
+}
+test('slicer settings are flattened and follow the job', () => {
+  const d = fakeProfiles(), s = buildSettings(d, { ...JOB, infill_pct: 15, layer_height_mm: 0.16, supports: 'none' });
+  assert.deepEqual([s.machine.a, s.machine.b, s.machine.inherits], ['1', '2', undefined]);
+  assert.match(s.machine.before_layer_change_gcode, /G92 E0/);
+  assert.deepEqual([s.process.sparse_infill_density, s.process.layer_height, s.process.enable_support], ['15%', '0.16', '0']);
+  assert.throws(() => buildSettings(d, { ...JOB, filament: { type: 'ABS' } }), /no print settings/);
+  assert.throws(() => flattenProfile(d, 'machine', 'nope'), /not found/);
+});
+
+test('a model that reads other files is refused', async () => {
+  const f = join(tmp(), 'x.scad');
+  for (const t of ['include </etc/passwd>', 'import("/etc/hosts");', 'surface("x.png");']) { writeFileSync(f, t); await assert.rejects(toStl(f, tmp(), config()), /not allowed/); }
+});
+
+test('folders: local, and Drive through a stand-in rclone with a real Google Doc name', async () => {
+  const d = tmp(), l = new LocalStore(d);
+  await l.put('Inbox', 'a.json', '{}'); const [f] = await l.list('Inbox'); await l.archive(f, 'ZZ');
+  assert.equal((await l.list('Inbox')).length, 0); assert.equal((await l.list('Done'))[0].name, 'ZZ_a.json');
+  const bin = join(d, 'rclone'), log = join(d, 'calls');
+  writeFileSync(bin, `#!/bin/sh\necho "$@" >> ${log}\ncase $1 in lsjson) echo '[{"Path":"top.scad.txt"},{"Path":"job.json"}]';; cat) printf '\\357\\273\\277cube(\\342\\200\\234x\\342\\200\\235);\\r\\n';; rcat) cat > ${d}/up;; esac\n`); chmodSync(bin, 0o755);
+  const r = new RcloneStore({ remote: 'zz', rootFolderId: 'ROOT' }, bin), list = await r.list('Inbox');
+  assert.deepEqual(list.map((x) => x.name), ['top.scad', 'job.json']);
+  assert.equal((await r.read('Inbox', list[0])).toString(), 'cube("x");\n');
+  await r.put('Sliced', 'x.3mf', Buffer.from('data')); assert.equal(readFileSync(join(d, 'up'), 'utf8'), 'data');
+  await r.archive(list[0], 'ZZ'); assert.match(readFileSync(log, 'utf8'), /moveto zz:Inbox\/top\.scad\.txt zz:Done\/ZZ_top\.scad\.txt .*ROOT/);
+});
+
+test('nothing private is a default, and live needs everything', () => {
+  const c = loadConfig({}); assert.equal(c.mode, 'dry_run'); assert.equal(c.cycler.enabled, false);
+  assert.equal([c.printer.host, c.printer.serial, c.printer.accessCode, c.camera.url, c.mqtt.host].join(''), '');
+  assert.equal(liveProblems(c, { visionReady: false }).length, 3);
+  assert.throws(() => loadConfig({ ARIADNE_MODE: 'yolo' }));
+});
+
+test('Home Assistant entities have the ids the board uses', () => {
+  const ids = JSON.stringify(discovery());
+  for (const id of ['a1_mini_plate_cycler_plates_remaining', 'a1_mini_clear_plate', 'ariadne_alert', 'ariadne_resume']) assert.ok(ids.includes(id), id);
+});
+
+test('the whole command in dry run: job in, sliced file out, nothing sent', async () => {
+  const d = tmp(), box = join(d, 'box'), bin = join(d, 'orca');
+  mkdirSync(join(box, 'Inbox'), { recursive: true });
+  writeFileSync(join(box, 'Inbox', 'part.stl'), cube()); writeFileSync(join(box, 'Inbox', 'job.json'), JSON.stringify(JOB));
+  writeFileSync(join(d, 'ok.3mf'), writeZip([['Metadata/plate_1.gcode', head]]));
+  writeFileSync(bin, `#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in --outputdir) o=$2;; --export-3mf) n=$2;; esac; shift; done\ncp ${d}/ok.3mf "$o/$n"\n`); chmodSync(bin, 0o755);
+  const env = { PATH: process.env.PATH, HOME: d, ARIADNE_STATE_DIR: join(d, 'state'), ARIADNE_STORAGE: 'local', ARIADNE_LOCAL_DIR: box, ARIADNE_SLICER_BIN: bin, ARIADNE_SLICER_PROFILES: fakeProfiles() };
+  const cli = (...a) => execFileSync(process.execPath, ['bin/ariadne.js', ...a], { env, encoding: 'utf8' });
+  cli('tick'); assert.ok(existsSync(join(box, 'Sliced', `${JOB.job_id}.gcode.3mf`)));
+  const s = JSON.parse(cli('status')); assert.equal(s.mode, 'dry_run'); assert.ok(!/print|sent/i.test(s.jobs[JOB.job_id]) || /would|dry/i.test(JSON.stringify(s)), JSON.stringify(s));
+});
