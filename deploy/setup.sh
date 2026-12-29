@@ -127,7 +127,7 @@ lib_packages() { # names the packages that hold what the slicer is missing
     apt-cache show "$p" >/dev/null 2>&1 || p=${p%t64}
     [[ " ${want[*]-} " == *" $p "* ]] || want+=("$p")
   done
-  printf '%s ' ${want[@]+"${want[@]}"}
+  [ ${#want[@]} = 0 ] || printf '%s ' "${want[@]}"
 }
 
 install_all() {
