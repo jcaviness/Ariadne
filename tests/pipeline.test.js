@@ -109,3 +109,7 @@ test('missing slicer does not reject the job', async () => {
   const r = rig(), p = r.make(); p.prepareJob = async () => { throw new Error('orca-slicer could not start: ENOENT'); };
   const t = await p.tick(); assert.match(t.state.alert, /slicer is not set up/); assert.deepEqual(t.state.jobs, {}); await r.tick(); assert.deepEqual(r.kinds(), ['print']);
 });
+test('the board gets status words its printing card understands', async () => {
+  const words = async (state) => { const r = rig({ status: { state, idle: false } }), p = r.make(); let view; p.ha = { takeCommands: async () => ({}), publish: async (v) => { view = v; } }; await p.tick(); return view.print_status; };
+  for (const [state, word] of [['PREPARE', 'preparing'], ['PAUSE', 'paused'], ['RUNNING', 'running'], ['FINISH', 'finish'], ['IDLE', 'idle']]) assert.equal(await words(state), word);
+});

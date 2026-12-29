@@ -8,6 +8,8 @@ import { checkSwapGcode, packGcode, sha256 } from './gcode3mf.js';
 import { liveProblems } from './config.js';
 
 const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, cycledFor: null, occupiedAt: null, alert: '', tries: 0 };
+// The words the Family Board card already understands.
+const BOARD_STATUS = { PREPARE: 'preparing', SLICING: 'preparing', PAUSE: 'paused' };
 const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
 
 export class Pipeline {
@@ -216,7 +218,7 @@ export class Pipeline {
     const s = this.state, slot = (n) => { const t = status?.trays.find((x) => x.slot === n); return t ? (t.type || 'Empty') : 'Unknown'; };
     const ready = Object.values(s.jobs).filter((j) => j.phase === 'ready').length;
     const view = {
-      print_status: status ? status.state.toLowerCase() : 'offline', progress: status?.progress ?? 0, job: status?.job || 'None', remaining: status?.remainingMin ?? 0,
+      print_status: status ? BOARD_STATUS[status.state] || status.state.toLowerCase() : 'offline', progress: status?.progress ?? 0, job: status?.job || 'None', remaining: status?.remainingMin ?? 0,
       bed: status?.bedC ?? null, nozzle: status?.nozzleC ?? null, nozzle_mm: status?.nozzleMm ?? null,
       slot_1: slot(1), slot_2: slot(2), slot_3: slot(3), slot_4: slot(4), plates: s.plates,
       ariadne: s.hold ? 'stopped' : s.active ? (s.active.type === 'cycle' ? 'swapping plate' : 'printing') : ready ? 'waiting' : 'idle',
