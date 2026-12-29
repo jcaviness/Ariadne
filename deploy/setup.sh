@@ -4,7 +4,7 @@
 #   install   add what is missing, then start the timer in test mode on a local folder
 #   trial     slice the test spinning top with the real slicer and print nothing
 #   connect   type the printer, camera, Home Assistant or Drive logins on this machine
-#   remove    take out what install added; packages, settings and job files stay
+#   remove    take out what install added; programs, settings and job files stay
 set -euo pipefail
 umask 077
 
@@ -18,6 +18,8 @@ ENVF=$CONF/ariadne.env
 UNITS=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 ORCA_DIR=$HOME/.local/opt/ariadne-orca-$ORCA_VERSION
 ORCA_BIN=$ORCA_DIR/orca
+TOOLS=$HOME/.local/opt/ariadne-tools
+export PATH="$PATH:$TOOLS/bin"
 JOBS=$HOME/ariadne-jobs
 PACKAGES=(ffmpeg openscad rclone)
 
@@ -37,7 +39,7 @@ set_env() { # KEY, with the value on stdin so it never shows in the process list
 }
 
 missing_libs() { # shared libraries the slicer still needs on this machine
-  LD_LIBRARY_PATH="$ORCA_DIR/app/lib/orca-runtime:$ORCA_DIR/app/bin" ldd "$ORCA_DIR/app/bin/orca-slicer" 2>/dev/null | awk '/not found/{print $1}' | sort -u
+  LD_LIBRARY_PATH="$ORCA_DIR/app/lib/orca-runtime:$ORCA_DIR/app/bin:$(private_libs)" ldd "$ORCA_DIR/app/bin/orca-slicer" 2>/dev/null | awk '/not found/{print $1}' | sort -u
 }
 
 check() {
@@ -56,38 +58,51 @@ check() {
   return $bad
 }
 
-apt_add() { # only ever adds: refuses if apt would remove or upgrade anything
-  local plan; plan=$(apt-get -s install --no-install-recommends --no-upgrade "$@") || die "apt cannot find: $*"
-  plan=$(grep -E '^Remv|^Inst [^ ]+ \[' <<<"$plan" | cut -d' ' -f1-4 || true)
-  [ -z "$plan" ] || die "adding $* would change packages already here, so nothing was installed:"$'\n'"$plan"
-  # needrestart would otherwise restart running services after the install.
-  local cmd=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends --no-upgrade "$@")
-  if [ "$(id -u)" = 0 ]; then "${cmd[@]}"
-  elif sudo -n true 2>/dev/null; then sudo -n "${cmd[@]}"
-  elif [ -t 0 ]; then sudo "${cmd[@]}"
-  else die "needs a password on this machine. Run there: sudo ${cmd[*]}"; fi
+# Programs and libraries that are not on this machine come from its own distribution, checked by apt, and are
+# unpacked into a private folder. No root, nothing installed or updated for anyone else, no service restarted.
+private_add() {
+  have apt-get && have dpkg-deb || die "please add these first: $*"
+  local tmp o plan; tmp=$(mktemp -d); mkdir -p "$tmp/lists/partial" "$tmp/cache/archives/partial" "$tmp/debs" "$TOOLS"
+  o=(-qq -o "Dir::State::lists=$tmp/lists" -o "Dir::Cache=$tmp/cache" -o Debug::NoLocking=1 -o APT::Sandbox::User=)
+  apt-get "${o[@]}" update || die "apt could not read its package lists"
+  plan=$(apt-get "${o[@]}" -s install --no-install-recommends "$@" | awk '$1=="Inst"{print $2}') || die "apt cannot find: $*"
+  if grep -qxE 'libc6|libc6:.*' <<<"$plan"; then die "this system is behind on updates; update it first"; fi
+  (cd "$tmp/debs" && apt-get "${o[@]}" download $plan)
+  local d; for d in "$tmp"/debs/*.deb; do dpkg-deb -x "$d" "$TOOLS"; done
+  say "added    $(find "$tmp/debs" -name '*.deb' | wc -l) packages, unpacked in $TOOLS only"
+}
+
+private_libs() { # every private folder that holds shared libraries
+  [ ! -d "$TOOLS" ] || find "$TOOLS" -name '*.so*' \( -type f -o -type l \) -path '*/lib/*' -printf '%h\n' | sort -u | grep -E '/lib(/[a-z0-9_]+-linux-gnu)?(/(blas|lapack|pulseaudio))?$' | paste -sd: - || true
+}
+
+wrap() { # NAME, for a program that only exists in the private folder
+  local bin=$TOOLS/usr/bin/$1; [ -x "$bin" ] || die "$1 did not unpack"
+  mkdir -p "$TOOLS/bin"; printf '#!/bin/sh\nexport LD_LIBRARY_PATH="%s"\nexec "%s" "$@"\n' "$(private_libs)" "$bin" > "$TOOLS/bin/$1"; chmod 700 "$TOOLS/bin/$1"
 }
 
 install_orca() {
-  [ -x "$ORCA_BIN" ] && return 0
+  [ -d "$ORCA_DIR/app" ] && return 0
   [ "$(uname -m)" = x86_64 ] || die "this OrcaSlicer build is for x86_64"
   local tmp; tmp=$(mktemp -d "$HOME/.ariadne-orca.XXXXXX")
   curl -fsSL --retry 3 -o "$tmp/orca.AppImage" "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/$ORCA_VERSION/$ORCA_FILE"
   echo "$ORCA_SHA256  $tmp/orca.AppImage" | sha256sum -c --quiet || die "the OrcaSlicer download is not the expected file; it was not run ($tmp)"
   chmod +x "$tmp/orca.AppImage"; (cd "$tmp" && ./orca.AppImage --appimage-extract >/dev/null)
   mkdir -p "$ORCA_DIR"; mv "$tmp/squashfs-root" "$ORCA_DIR/app"; unlink "$tmp/orca.AppImage"; rmdir "$tmp"
-  # Its own settings folder, so an OrcaSlicer someone already uses here keeps its settings.
+}
+
+wrap_orca() { # its own settings folder, so an OrcaSlicer someone already uses here keeps its settings
   cat > "$ORCA_BIN" <<W
 #!/bin/sh
-export HOME="$ORCA_DIR/home" XDG_CONFIG_HOME="$ORCA_DIR/home/.config" XDG_CACHE_HOME="$ORCA_DIR/home/.cache"
-exec "$ORCA_DIR/app/AppRun" "\$@"
+export HOME="$ORCA_DIR/home" XDG_CONFIG_HOME="$ORCA_DIR/home/.config" XDG_CACHE_HOME="$ORCA_DIR/home/.cache" LC_ALL=C
+export LD_LIBRARY_PATH="$ORCA_DIR/app/lib/orca-runtime:$ORCA_DIR/app/bin:$(private_libs)"
+exec "$ORCA_DIR/app/bin/orca-slicer" "\$@"
 W
   chmod 700 "$ORCA_BIN"; mkdir -p "$ORCA_DIR/home/.config"
 }
 
-orca_libs() {
-  local libs want=() l p; libs=$(missing_libs); [ -z "$libs" ] && return 0
-  have apt-get || die "OrcaSlicer needs these libraries: $libs"
+lib_packages() { # names the packages that hold what the slicer is missing
+  local libs want=() l p; libs=$(missing_libs)
   for l in $libs; do
     case $l in
       libwebkit2gtk-4.1.so*) p=libwebkit2gtk-4.1-0 ;; libjavascriptcoregtk-4.1.so*) p=libjavascriptcoregtk-4.1-0 ;;
@@ -100,14 +115,16 @@ orca_libs() {
     apt-cache show "$p" >/dev/null 2>&1 || p=${p%t64}
     [[ " ${want[*]-} " == *" $p "* ]] || want+=("$p")
   done
-  apt_add "${want[@]}"
-  libs=$(missing_libs); [ -z "$libs" ] || die "OrcaSlicer still needs: $libs"
+  printf '%s ' ${want[@]+"${want[@]}"}
 }
 
 install_all() {
   have node && [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 20 ] || die "Node 20 or newer is needed first"
-  local m; m=$(missing_packages); if [ -n "$m" ]; then have apt-get || die "please add: $m"; apt_add $m; fi
-  install_orca; orca_libs
+  local m l p; install_orca
+  m=$(missing_packages); l=$(lib_packages); [ -z "$m$l" ] || private_add $m $l
+  for p in $m; do wrap "$p"; done
+  l=$(missing_libs | tr '\n' ' '); [ -z "$l" ] || die "OrcaSlicer still needs: $l"
+  wrap_orca
   mkdir -p "$CONF" "$UNITS" "$JOBS"
   if [ ! -f "$ENVF" ]; then
     install -m 600 "$SRC/config/ariadne.env.example" "$ENVF"
@@ -115,7 +132,7 @@ install_all() {
   fi
   echo "$ORCA_BIN" | set_env ARIADNE_SLICER_BIN; echo "$ORCA_DIR/app/resources/profiles/BBL" | set_env ARIADNE_SLICER_PROFILES
   local f; for f in service timer; do
-    sed "s#%h/ariadne#$SRC#g; s#/usr/bin/env node#$(command -v node)#" "$SRC/deploy/systemd/ariadne-watcher.$f" > "$UNITS/ariadne-watcher.$f"
+    sed "s#%h/ariadne#$SRC#g; s#/usr/bin/env node#$(command -v node)#; s#^\[Service\]#[Service]\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin:$TOOLS/bin#" "$SRC/deploy/systemd/ariadne-watcher.$f" > "$UNITS/ariadne-watcher.$f"
   done
   if user_systemd; then
     systemctl --user daemon-reload; systemctl --user enable --now ariadne-watcher.timer
@@ -164,7 +181,7 @@ remove() {
   systemctl --user disable --now ariadne-watcher.timer 2>/dev/null || true
   local f; for f in service timer; do [ ! -f "$UNITS/ariadne-watcher.$f" ] || unlink "$UNITS/ariadne-watcher.$f"; done
   systemctl --user daemon-reload 2>/dev/null || true
-  say "done     the timer is gone. Kept: $ENVF, $JOBS, $ORCA_DIR and any packages"
+  say "done     the timer is gone. Kept: $ENVF, $JOBS, $ORCA_DIR and $TOOLS"
 }
 
 case ${1:-check} in
