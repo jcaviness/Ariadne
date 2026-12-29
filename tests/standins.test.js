@@ -16,7 +16,7 @@ import { readZip } from '../src/zip.js';
 import { packGcode } from '../src/gcode3mf.js';
 import { config, tmp } from './helpers.js';
 
-const on = process.env.ARIADNE_STANDINS === '1', opt = { skip: !on };
+const on = process.env.ARIADNE_STANDINS === '1', opt = { skip: !on, timeout: 60000 };
 const dir = tmp(), SERIAL = 'ZZTESTSERIAL', CODE = 'zz-test-code', kids = [];
 const [MQTTS, PLAIN, FTPS, PASV] = [28883, 21883, 20990, 21100];
 const wait = (p) => new Promise((r) => setTimeout(r, p));
@@ -26,8 +26,11 @@ before(async () => {
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', `/CN=${SERIAL}`, '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem')], { stdio: 'ignore' });
   execFileSync('mosquitto_passwd', ['-b', '-c', join(dir, 'pw'), 'bblp', CODE]);
   writeFileSync(join(dir, 'm.conf'), `per_listener_settings true\nuser ${userInfo().username}\nlistener ${MQTTS} 127.0.0.1\ncertfile ${dir}/cert.pem\nkeyfile ${dir}/key.pem\npassword_file ${dir}/pw\nallow_anonymous false\nlistener ${PLAIN} 127.0.0.1\nallow_anonymous true\n`);
-  kids.push(spawn('mosquitto', ['-c', join(dir, 'm.conf')], { stdio: 'ignore' }));
-  await wait(800);
+  const broker = spawn('mosquitto', ['-c', join(dir, 'm.conf')], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let said = ''; broker.stdout.on('data', (d) => { said += d; }); broker.stderr.on('data', (d) => { said += d; });
+  kids.push(broker);
+  await wait(1500);
+  if (broker.exitCode !== null) throw new Error(`mosquitto did not start: ${said}`);
 });
 after(() => kids.forEach((k) => k.kill()));
 
@@ -57,7 +60,7 @@ test('another certificate is refused before the code is sent; a wrong code is re
   await assert.rejects(new Printer({ ...cfg(), accessCode: 'nope' }).status(), /refused|closed/);
 });
 test('upload and start: one file, one start command, right slot', opt, async () => {
-  const files = {}, srv = await ftpsServer(files), p = await fakePrinter();
+  const files = {}, p = await fakePrinter(), srv = await ftpsServer(files);
   try {
     const data = packGcode('G90\nG1 X1\n');
     const r = await new Printer(cfg()).startJob({ name: 'zz.gcode.3mf', data, title: 'ariadne-zz', slot: 2 });

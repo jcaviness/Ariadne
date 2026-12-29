@@ -19,12 +19,11 @@ jobs:
       - run: npm ci
       - run: npm test
   standins:
+    # In a container: on the hosted Ubuntu image the broker would not start from a temp folder config.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    container: node:20-bookworm
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mosquitto ffmpeg openscad
+      - run: apt-get update -qq && apt-get install -y -qq mosquitto ffmpeg openscad
       - run: ARIADNE_STANDINS=1 npm test
