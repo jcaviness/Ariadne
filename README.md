@@ -26,13 +26,25 @@ A start command is sent once. If the reply is lost, Ariadne watches what the pri
 
 ## Set up
 
+Needs a Linux server with Node 20 or newer and git. Everything goes in your own home folder: no root, and no package on the machine is added or updated.
+
 ```sh
-git clone https://github.com/jcaviness/Ariadne ~/ariadne
-mkdir -p ~/.config/ariadne ~/.config/systemd/user
-install -m 600 ~/ariadne/config/ariadne.env.example ~/.config/ariadne/ariadne.env   # then fill it in
-cp ~/ariadne/deploy/systemd/ariadne-watcher.* ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now ariadne-watcher.timer
+git clone https://github.com/jcaviness/Ariadne ~/ariadne && cd ~/ariadne
+deploy/setup.sh check      # looks, changes nothing
+deploy/setup.sh install    # missing programs, OrcaSlicer, and the timer in test mode on ~/ariadne-jobs
+deploy/setup.sh trial      # slices the test top with the real slicer, sends nothing
 ```
+
+Type the logins yourself, in a terminal on the server. Codes and passwords stay hidden and go only into `~/.config/ariadne/ariadne.env`:
+
+```sh
+deploy/setup.sh connect printer
+deploy/setup.sh connect camera
+deploy/setup.sh connect home
+deploy/setup.sh connect drive
+```
+
+`deploy/setup.sh remove` takes the timer out again.
 
 `ariadne doctor` says what works and what is missing. It sends nothing that heats or moves the printer.
 

@@ -55,7 +55,7 @@ check() {
   if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then say "ok       timers run while logged out"; else say "needs    timers allowed while logged out"; fi
   if [ -f "$ENVF" ]; then say "found    $ENVF, mode $(sed -n 's/^ARIADNE_MODE=//p' "$ENVF")"; fi
   if systemctl --user cat ariadne-watcher.timer >/dev/null 2>&1; then say "found    ariadne timer: $(systemctl --user is-active ariadne-watcher.timer || true)"; fi
-  m=$( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain) 2>/dev/null | awk '{print $1}' | grep -iE '^(ariadne|bambu|orca|octoprint|klipper|moonraker)' | grep -v ariadne-watcher | tr '\n' ' ' || true)
+  m=$( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain | grep -v ariadne-watcher) 2>/dev/null | awk '{print $1}' | grep -iE '^(ariadne|bambu|orca|octoprint|klipper|moonraker)' | tr '\n' ' ' || true)
   say "found    other printing services: ${m:-none}"
   return $bad
 }
@@ -143,8 +143,10 @@ install_all() {
     echo local | set_env ARIADNE_STORAGE; echo "$JOBS" | set_env ARIADNE_LOCAL_DIR
   fi
   echo "$ORCA_BIN" | set_env ARIADNE_SLICER_BIN; echo "$PROFILES" | set_env ARIADNE_SLICER_PROFILES
-  local f; for f in service timer; do
-    sed "s#%h/ariadne#$SRC#g; s#/usr/bin/env node#$(command -v node)#; s#^\[Service\]#[Service]\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin:$TOOLS/bin#" "$SRC/deploy/systemd/ariadne-watcher.$f" > "$UNITS/ariadne-watcher.$f"
+  local f u; for f in service timer; do
+    u=$UNITS/ariadne-watcher.$f
+    if [ -f "$u" ] && ! grep -q '^# from deploy/setup.sh' "$u"; then cp -n "$u" "$u.before"; say "note     replaced an older ariadne-watcher.$f; the old one is kept as $u.before"; fi
+    sed "1s|^|# from deploy/setup.sh\n|; s#%h/ariadne#$SRC#g; s#/usr/bin/env node#$(command -v node)#; s#^\[Service\]#[Service]\nEnvironment=PATH=/usr/local/bin:/usr/bin:/bin:$TOOLS/bin#" "$SRC/deploy/systemd/ariadne-watcher.$f" > "$UNITS/ariadne-watcher.$f"
   done
   if user_systemd; then
     systemctl --user daemon-reload; systemctl --user enable --now ariadne-watcher.timer
