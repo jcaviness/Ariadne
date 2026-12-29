@@ -8,9 +8,9 @@
 set -euo pipefail
 umask 077
 
-ORCA_VERSION=@VERSION@
-ORCA_FILE=@FILE@
-ORCA_SHA256=@SHA@
+ORCA_VERSION=v2.5.5
+ORCA_FILE=OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.5.AppImage
+ORCA_SHA256=9b54233d2d9bea7f670a5a80db4b4c27c8368e9f07950832caf476ea811586d6
 
 SRC=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ariadne
@@ -37,7 +37,7 @@ set_env() { # KEY, with the value on stdin so it never shows in the process list
 }
 
 missing_libs() { # shared libraries the slicer still needs on this machine
-  LD_LIBRARY_PATH="$ORCA_DIR/app/bin:$ORCA_DIR/app/lib" ldd "$ORCA_DIR/app/bin/orca-slicer" 2>/dev/null | awk '/not found/{print $1}' | sort -u
+  LD_LIBRARY_PATH="$ORCA_DIR/app/lib/orca-runtime:$ORCA_DIR/app/bin" ldd "$ORCA_DIR/app/bin/orca-slicer" 2>/dev/null | awk '/not found/{print $1}' | sort -u
 }
 
 check() {
@@ -51,16 +51,18 @@ check() {
   if [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]; then say "ok       timers run while logged out"; else say "needs    timers allowed while logged out"; fi
   if [ -f "$ENVF" ]; then say "found    $ENVF, mode $(sed -n 's/^ARIADNE_MODE=//p' "$ENVF")"; fi
   if systemctl --user cat ariadne-watcher.timer >/dev/null 2>&1; then say "found    ariadne timer: $(systemctl --user is-active ariadne-watcher.timer || true)"; fi
-  say "found    services here that look related: $( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain) 2>/dev/null | awk '{print $1}' | grep -iE 'ariadne|bambu|orca|print' | grep -viE '^cups|ariadne-watcher' | tr '\n' ' ' || true)"
+  m=$( (systemctl list-units --all --no-legend --plain; systemctl --user list-units --all --no-legend --plain) 2>/dev/null | awk '{print $1}' | grep -iE 'ariadne|bambu|orca|print' | grep -viE '^cups|ariadne-watcher' | tr '\n' ' ' || true)
+  say "found    other printing services: ${m:-none}"
   return $bad
 }
 
 apt_add() { # only ever adds: refuses if apt would remove or upgrade anything
   local plan; plan=$(apt-get -s install --no-install-recommends --no-upgrade "$@") || die "apt cannot find: $*"
   if grep -qE '^Remv|^Inst [^ ]+ \[' <<<"$plan"; then die "adding $* would change packages already here; nothing was installed"; fi
-  local cmd=(apt-get install -y --no-install-recommends --no-upgrade "$@")
-  if [ "$(id -u)" = 0 ]; then DEBIAN_FRONTEND=noninteractive "${cmd[@]}"
-  elif sudo -n true 2>/dev/null; then sudo -n env DEBIAN_FRONTEND=noninteractive "${cmd[@]}"
+  # needrestart would otherwise restart running services after the install.
+  local cmd=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends --no-upgrade "$@")
+  if [ "$(id -u)" = 0 ]; then "${cmd[@]}"
+  elif sudo -n true 2>/dev/null; then sudo -n "${cmd[@]}"
   elif [ -t 0 ]; then sudo "${cmd[@]}"
   else die "needs a password on this machine. Run there: sudo ${cmd[*]}"; fi
 }
@@ -76,8 +78,8 @@ install_orca() {
   # Its own settings folder, so an OrcaSlicer someone already uses here keeps its settings.
   cat > "$ORCA_BIN" <<W
 #!/bin/sh
-export HOME="$ORCA_DIR/home" XDG_CONFIG_HOME="$ORCA_DIR/home/.config" LD_LIBRARY_PATH="$ORCA_DIR/app/bin:$ORCA_DIR/app/lib"
-exec "$ORCA_DIR/app/bin/orca-slicer" "\$@"
+export HOME="$ORCA_DIR/home" XDG_CONFIG_HOME="$ORCA_DIR/home/.config" XDG_CACHE_HOME="$ORCA_DIR/home/.cache"
+exec "$ORCA_DIR/app/AppRun" "\$@"
 W
   chmod 700 "$ORCA_BIN"; mkdir -p "$ORCA_DIR/home/.config"
 }
@@ -91,7 +93,7 @@ orca_libs() {
       libGL.so*) p=libgl1 ;; libOpenGL.so*) p=libopengl0 ;; libGLU.so*) p=libglu1-mesa ;; libEGL.so*) p=libegl1 ;;
       libgtk-3.so*|libgdk-3.so*) p=libgtk-3-0t64 ;; libsoup-3.0.so*) p=libsoup-3.0-0 ;; libsecret-1.so*) p=libsecret-1-0 ;;
       libgstreamer-1.0.so*|libgstbase-1.0.so*) p=libgstreamer1.0-0 ;; libgst*) p=libgstreamer-plugins-base1.0-0 ;;
-      libmspack.so*) p=libmspack0t64 ;; libSM.so*) p=libsm6 ;; libICE.so*) p=libice6 ;;
+      libwayland-server.so*) p=libwayland-server0 ;; libmspack.so*) p=libmspack0t64 ;; libSM.so*) p=libsm6 ;; libICE.so*) p=libice6 ;;
       *) die "OrcaSlicer needs $l and this script does not know which package has it" ;;
     esac
     apt-cache show "$p" >/dev/null 2>&1 || p=${p%t64}

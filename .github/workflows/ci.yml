@@ -27,3 +27,37 @@ jobs:
       - uses: actions/checkout@v4
       - run: apt-get update -qq && apt-get install -y -qq mosquitto ffmpeg openscad
       - run: ARIADNE_STANDINS=1 npm test
+  # The real slicer, installed by the same script a home server uses, on a machine that is thrown away.
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Note what is here first
+        run: |
+          sudo loginctl enable-linger "$USER"; echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          dpkg-query -W -f '${Package}:${Architecture} ${Version}\n' | sort > "$RUNNER_TEMP/before"
+          systemctl list-units --type=service --state=running --no-legend --plain | awk '{print $1}' | grep -vE 'user@|packagekit|fwupd|update|motd|apt|systemd-' | sort | while read -r u; do echo "$u $(systemctl show -p MainPID --value "$u")"; done > "$RUNNER_TEMP/units"
+      - run: deploy/setup.sh check || true
+      - run: deploy/setup.sh install
+      - name: Nothing that was here changed
+        run: |
+          dpkg-query -W -f '${Package}:${Architecture} ${Version}\n' | sort > "$RUNNER_TEMP/after"
+          test -z "$(comm -23 "$RUNNER_TEMP/before" "$RUNNER_TEMP/after")"
+          while read -r u pid; do test "$(systemctl show -p MainPID --value "$u")" = "$pid" || { echo "$u restarted"; exit 1; }; done < "$RUNNER_TEMP/units"
+      - run: deploy/setup.sh trial
+      - name: The timer runs in test mode, settings are private, a second install keeps them
+        run: |
+          F=~/.config/ariadne/ariadne.env
+          test "$(stat -c %a "$F")" = 600; grep -qx ARIADNE_MODE=dry_run "$F"
+          printf 'zz.invalid\nzz user\nzz p@ss:/w#rd\n' | script -qec 'deploy/setup.sh connect camera' /dev/null > "$RUNNER_TEMP/out" || true
+          grep -qx 'ARIADNE_CAMERA_URL=rtsp://zz%20user:zz%20p%40ss%3A%2Fw%23rd@zz.invalid:554/stream1' "$F"
+          ! grep -qE 'p@ss|p%40ss' "$RUNNER_TEMP/out"
+          deploy/setup.sh install; grep -q zz.invalid "$F"
+          systemctl --user start ariadne-watcher.service; systemctl --user is-active ariadne-watcher.timer
+          node bin/ariadne.js status; deploy/setup.sh check
+          deploy/setup.sh remove; ! systemctl --user cat ariadne-watcher.timer 2>/dev/null; test -f "$F"
