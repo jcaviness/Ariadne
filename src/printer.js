@@ -46,12 +46,15 @@ export class Printer {
     });
   }
 
-  // Upload, start, then wait until the printer itself reports this job. Never retried: a lost reply must not start a second print.
-  async startJob({ name, data, title, slot, tray = true, onSent = () => {} }) {
+  // Upload, look at the printer once more, start, then wait until the printer itself reports this job. Never retried: a lost reply must
+  // not start a second print. guard(status) names a reason not to start after all, or nothing.
+  async startJob({ name, data, title, slot, tray = true, guard = () => null, onSent = () => {} }) {
     await ftpsUpload({ host: this.cfg.host, port: this.cfg.ftpsPort, username: 'bblp', password: this.cfg.accessCode, tlsCheck: certCheck(this.cfg) }, name, data);
     return this.withMqtt(async ({ report, waitFor, send }) => {
-      if (!(await waitFor((r) => r.gcode_state, 10000))) throw new Error('The printer sent no status, so the job was not started');
+      if (!(await waitFor((r) => r.gcode_state && r.bed_temper !== undefined, 10000))) throw new Error('The printer sent no status, so the job was not started');
       if (!isIdle(report.gcode_state)) throw new Error('The printer became busy, so the job was not started');
+      const why = guard(normalize(report));
+      if (why) return { refused: why };
       onSent();
       await send('print', {
         command: 'project_file', param: 'Metadata/plate_1.gcode', url: `${this.cfg.urlPrefix}${name}`, file: name,

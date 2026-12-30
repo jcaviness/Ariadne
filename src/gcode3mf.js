@@ -38,26 +38,36 @@ export function inspectSliced(buf, { filament, nozzle }) {
   };
 }
 
-// The swap file comes from the maker of the plate cycler. It is refused if it could heat, extrude, home or leave the printer's travel.
+// The swap file comes from the maker of the plate cycler. It is refused if it could heat, extrude, home, move the origin or leave the
+// printer's travel. Relative moves are added up; one that starts from an unknown place is refused.
+const TRAVEL = { X: [-15, 190], Y: [-5, 190], Z: [0, 186] };
 export function checkSwapGcode(text) {
-  const errors = [];
+  const errors = [], pos = {};
   let moves = 0, relative = false;
   text.split(/\r?\n/).forEach((raw, i) => {
-    const line = raw.replace(/;.*/, '').trim().toUpperCase();
+    const line = raw.replace(/;.*/, '').replace(/\([^)]*\)/g, '').replace(/\*\d+\s*$/, '').toUpperCase().replace(/\s+/g, '').replace(/^N\d+/, '');
     if (!line) return;
-    const at = `line ${i + 1}`, cmd = line.split(/\s+/)[0], arg = (l) => num(new RegExp(`\\s${l}(-?[\\d.]+)`), line);
-    if (/^M(104|109|140|190|141|191)$/.test(cmd) && (arg('S') > 40 || arg('R') > 40)) errors.push(`${at} heats the printer`);
-    else if (/^G(28|29|30|38)/.test(cmd)) errors.push(`${at} homes or probes, which would hit a part on the plate`);
-    else if (cmd === 'G91') relative = true;
-    else if (cmd === 'G90') relative = false;
-    else if (/^G[0-3]$/.test(cmd)) {
+    const at = `line ${i + 1}`, [, cmd, rest] = /^([A-Z]\d+(?:\.\d+)?)(.*)$/.exec(line) || [];
+    if (!cmd) { errors.push(`${at} cannot be read`); return; }
+    const args = Object.fromEntries([...rest.matchAll(/([A-Z])([-+]?(?:\d+\.?\d*|\.\d+))?/g)].map(([, l, v]) => [l, v === undefined ? null : Number(v)]));
+    const code = cmd.replace(/^([A-Z])0+(?=\d)/, '$1');
+    if (/^M(104|109|140|190|141|191)$/.test(code)) { if (args.S > 40 || args.R > 40) errors.push(`${at} heats the printer`); }
+    else if (/^G(28|29|30|38)/.test(code)) errors.push(`${at} homes or probes, which would hit a part on the plate`);
+    else if (/^G92/.test(code)) errors.push(`${at} changes where the printer thinks it is`);
+    else if (code === 'G91') relative = true;
+    else if (code === 'G90') relative = false;
+    else if (/^G[0-3]$/.test(code)) {
+      if (/[GM]\d/.test(rest)) { errors.push(`${at} holds more than one command`); return; }
       moves++;
-      if (arg('E')) errors.push(`${at} pushes filament`);
-      if (!relative) for (const [l, lo, hi] of [['X', -15, 190], ['Y', -5, 190], ['Z', 0, 186]]) {
-        const v = arg(l);
-        if (v !== null && (v < lo || v > hi)) errors.push(`${at} moves ${l} outside the printer`);
+      if (args.E) errors.push(`${at} pushes filament`);
+      for (const [l, [lo, hi]] of Object.entries(TRAVEL)) {
+        if (!(l in args)) continue;
+        if (args[l] === null) { errors.push(`${at} cannot be read`); continue; }
+        if (relative && pos[l] === undefined) { errors.push(`${at} moves ${l} from an unknown place`); continue; }
+        pos[l] = relative ? pos[l] + args[l] : args[l];
+        if (pos[l] < lo || pos[l] > hi) errors.push(`${at} moves ${l} outside the printer`);
       }
-    } else if (/^(M9[789]\d|M50[0-9]|M30|M28|M29)$/.test(cmd)) errors.push(`${at} uses ${cmd}, which is not allowed`);
+    } else if (/^(M9[789]\d|M50\d|M30|M28|M29|M206|M428|G5\d(\.\d)?|G10|G20|T\d+)$/.test(code)) errors.push(`${at} uses ${cmd}, which is not allowed`);
   });
   if (moves < 4) errors.push('file has almost no movement, so it cannot be a plate swap');
   return { ok: !errors.length, errors, moves };

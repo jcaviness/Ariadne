@@ -59,6 +59,9 @@ test('swap files that heat, home, extrude or leave the printer are refused', () 
   const ok = 'G90\nG1 Z180\nG1 X-10\nG1 Y180\nG1 Y0\n';
   assert.equal(checkSwapGcode(ok).ok, true);
   for (const bad of ['G28', 'M104 S200', 'M190 S60', 'G1 X5 E3', 'G1 Z250', 'M502']) assert.equal(checkSwapGcode(ok + bad).ok, false, bad);
+  for (const bad of ['G1X500', 'M104S200', 'G28X', 'G92 Z0', 'G91\nG1 Z190', 'G1 X-10\nG91\nG1 X-10', 'N5 M104 S200', 'g1 x500', 'G01 X500', 'G1 X10 M104 S200', 'G1 X', 'hello', 'G1 X1 E+.5', 'M140 S60 ; ok', 'T1']) assert.equal(checkSwapGcode(ok + bad + '\n').ok, false, bad);
+  assert.equal(checkSwapGcode('G91\nG1 Z10\nG1 Z10\nG1 Z10\nG1 Z10\n').ok, false, 'relative from an unknown place');
+  for (const good of ['G91\nG1 Z-10 F300\nG90', 'G4P500', 'M400', '(note) G1X10Y5F3000', 'M104 S0']) assert.deepEqual(checkSwapGcode(ok + good + '\n').errors, [], good);
   assert.equal(checkSwapGcode('; nothing\n').ok, false);
 });
 
@@ -128,6 +131,10 @@ test('a command typed by hand waits for a pass in progress; a second pass leaves
   assert.match(await cli('tick'), /already_running/);
   const waiting = cli('status'); setTimeout(release, 900);
   assert.equal(JSON.parse(await waiting).mode, 'dry_run');
+});
+test('a lock left by a process that is gone does not block, also when its number is in use again', () => {
+  const f = join(tmp(), 'lock');
+  for (const left of ['999999999', `${process.pid} other-boot:1`, '']) { writeFileSync(f, left); const free = acquireLock(f); assert.ok(free, left); assert.equal(acquireLock(f), null); free(); }
 });
 test('settings file: taken as written, refused when others can read it', () => {
   const d = tmp(), f = join(d, 'a.env');

@@ -11,7 +11,8 @@ export const IDLE = { state: 'IDLE', idle: true, job: '', progress: 0, remaining
 export const PLATE = [[0.3, 0.35], [0.7, 0.35], [0.75, 0.85], [0.25, 0.85]];
 
 // A drawn camera picture: a textured room, a dark plate with grain, and an optional part on it.
-export function scene({ part = null, light = 1, seed = 1, shift = 0, noise = 3 } = {}) {
+// plate: another color for the plate's place, as when there is no plate on the bed.
+export function scene({ part = null, plate = null, light = 1, seed = 1, shift = 0, noise = 3 } = {}) {
   let s = seed * 7919;
   const rnd = () => ((s = (s * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * 2 - 1;
   const b = Buffer.alloc(PX);
@@ -19,6 +20,7 @@ export function scene({ part = null, light = 1, seed = 1, shift = 0, noise = 3 }
     const x = x0 + shift, u = x / W, v = y / H, half = 0.2 + (v - 0.35) * 0.1;
     const onPlate = v > 0.35 && v < 0.85 && Math.abs(u - 0.5) < half;
     let c = onPlate ? [70 + 6 * Math.sin(x * 2.1) * Math.sin(y * 1.7), 66, 58] : [110 + 50 * Math.sin(x / 9) + 30 * Math.cos(y / 7), 105 + 45 * Math.sin((x + y) / 11), 95 + 40 * Math.cos(x / 13)];
+    if (onPlate && plate) c = plate;
     if (part && Math.hypot(x - part.x, y - part.y) < part.r) c = part.rgb;
     for (let k = 0; k < 3; k++) b[(y * W + x0) * 3 + k] = Math.max(0, Math.min(255, c[k] * light + rnd() * noise));
   }

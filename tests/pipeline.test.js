@@ -19,9 +19,9 @@ function rig({ verdicts = ['clear'], status = {}, live = true, cycler = true, pr
   writeFileSync(join(dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, ...job })); writeFileSync(join(dir, 'Inbox', 'part.stl'), 'x');
   r.printer = {
     status: async () => { if (!r.now) throw new Error('offline'); return r.now; },
-    startJob: async (o) => { if (r.startError === 'before') throw new Error('no'); o.onSent(); if (r.startError === 'after') throw new Error('lost'); r.starts.push(o); r.now = { ...r.now, state: 'RUNNING', idle: false, job: o.title }; return { confirmed: true }; },
+    startJob: async (o) => { if (r.startError === 'before') throw new Error('no'); const why = o.guard(r.later || r.now); if (why) return { refused: why }; o.onSent(); if (r.startError === 'after') throw new Error('lost'); r.starts.push(o); r.now = { ...r.now, state: 'RUNNING', idle: false, job: o.title }; return { confirmed: true }; },
   };
-  r.plate = { ready: proven, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberFinishedPrint: async () => { r.plate.remembered++; }, check: async () => ({ verdict: r.verdicts[Math.min(r.checks++, r.verdicts.length - 1)], why: 'test' }) };
+  r.plate = { ready: proven, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberLastPrint: async () => { if (r.noPicture) return false; r.plate.remembered++; return true; }, check: async () => ({ verdict: r.verdicts[Math.min(r.checks++, r.verdicts.length - 1)], why: 'test' }) };
   r.make = () => new Pipeline(cfg, { store: r.store, printer: r.printer, plate: r.plate, now: () => r.clock, prepareJob: async (j, _s, work) => { const file = join(work, 'out.3mf'); writeFileSync(file, 'sliced'); return { ok: true, errors: [], file, sliced: { minutes: 30 } }; } });
   r.make().setPlates(plates);
   r.tick = async (min = 2) => { r.clock += min * 60000; return r.make().tick(); };
@@ -104,6 +104,53 @@ test('sliced file changed on disk is refused', async () => {
 });
 test('bad job files are refused', async () => {
   for (const job of [{ source_file: '../../etc/passwd' }, { job_id: '../x' }, { ams_lite: { target_slot: 9 } }, { mode: 'cloud' }]) { const r = rig({ job }); const t = await r.tick(); assert.deepEqual(r.starts, []); assert.match(t.state.alert, /rejected/); }
+});
+test('Resume with nothing stopped leaves a running print alone', async () => {
+  const r = rig(); await r.tick(); r.make().resume(); const t = await r.tick();
+  assert.equal(t.state.jobs[JOB.job_id].phase, 'printing'); assert.ok(t.state.active);
+  r.finish(); assert.equal((await r.tick()).state.jobs[JOB.job_id].phase, 'done');
+});
+test('the job is on record as printing before the start command goes out', async () => {
+  const r = rig(), p = r.make(); let saved; r.printer.startJob = async (o) => { o.onSent(); saved = r.make().state; return { confirmed: true }; };
+  await p.tick(); assert.equal(saved.jobs[JOB.job_id].phase, 'printing'); assert.ok(saved.active); assert.equal(saved.needPicture, true);
+});
+test('a printer that changed while the file was sent gets no start command', async () => {
+  for (const [later, verdict, why] of [[{ bedC: 60 }, 'clear', /bed is still warm/], [{ trays: [] }, 'clear', /slot 1 is empty/], [{ homed: false }, 'occupied', /lost its position/]]) {
+    const r = rig({ verdicts: [verdict] }); r.later = { ...r.now, ...later }; await r.tick(); const t = await r.tick();
+    assert.deepEqual(r.starts, []); assert.match(t.state.alert, why); assert.equal(t.state.plates, 3); assert.equal(t.state.active, null);
+  }
+});
+test('no print until the picture of the last print is taken, also after a failed one', async () => {
+  const r = rig(); r.noPicture = true; await r.tick(); r.finish('FAILED'); let t = await r.tick(); assert.equal(t.state.needPicture, true);
+  writeFileSync(join(r.dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, job_id: 'ZZ-2' })); r.make().resume();
+  t = await r.tick(); assert.equal(r.starts.length, 1); assert.match(t.state.alert, /picture of the last print/);
+  r.noPicture = false; t = await r.tick(); assert.equal(r.plate.remembered, 1); assert.equal(r.starts.length, 2); assert.equal(t.state.alert, '');
+  const f = rig(); await f.tick(); f.finish('FAILED'); await f.tick(); await f.tick(); assert.equal(f.plate.remembered, 1);
+});
+test('an alert goes away with its cause and is said again when it comes back', async () => {
+  const r = rig({ verdicts: ['unknown', 'unknown', 'clear'] }), said = async () => (await r.tick()).messages.filter((m) => m.event === 'alert').length;
+  assert.equal(await said(), 1); assert.equal(await said(), 0); await r.tick(); assert.equal(r.make().state.alert, '');
+  r.now = { ...r.now, state: 'PAUSE', idle: false }; assert.equal(await said(), 1); r.now.state = 'RUNNING'; assert.equal(await said(), 0); assert.equal(r.make().state.alert, '');
+  r.now.state = 'PAUSE'; assert.equal(await said(), 1);
+});
+test('a rejected job is said for as long as its file is there', async () => {
+  const r = rig({ job: { mode: 'cloud' } }); await r.tick(); assert.match((await r.tick()).state.alert, /rejected/);
+  rmSync(join(r.dir, 'Inbox', 'job.json')); assert.equal((await r.tick()).state.alert, '');
+});
+test('an old look at a plate does not count toward a swap', async () => {
+  const r = rig({ verdicts: ['occupied'] }); await r.tick(); await r.tick(30); assert.deepEqual(r.kinds(), []); await r.tick(); assert.deepEqual(r.kinds(), ['swap']);
+});
+test('a job prepared in test mode does not print once live printing is on', async () => {
+  const r = rig({ live: false }); await r.tick(); r.cfg.mode = 'live'; await r.tick(); await r.tick(); assert.deepEqual(r.starts, []);
+  const s = r.make(); s.state.jobs[JOB.job_id].phase = 'ready'; s.save(); await r.tick(); assert.deepEqual(r.starts, [], 'one saved by an earlier version');
+  writeFileSync(join(r.dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, job_id: 'ZZ-2' })); await r.tick(); assert.deepEqual(r.kinds(), ['print']);
+});
+test('damaged notes stop everything and say so', async () => {
+  const r = rig(); writeFileSync(join(r.cfg.stateDir, 'state.json'), '{"jobs": {'); let t = await r.tick(); t = await r.tick();
+  assert.deepEqual(r.starts, []); assert.match(t.state.alert, /^Stopped: its saved notes were damaged/); assert.ok(readdirSync(r.cfg.stateDir).includes('state.json.damaged'));
+});
+test('a fault in a pass raises an alert', async () => {
+  const r = rig(); r.plate.check = async () => { throw new Error('disk'); }; await assert.rejects(r.tick(), /disk/); assert.match(r.make().state.alert, /ran into a fault/);
 });
 test('missing slicer does not reject the job', async () => {
   const r = rig(), p = r.make(); p.prepareJob = async () => { throw new Error('orca-slicer could not start: ENOENT'); };

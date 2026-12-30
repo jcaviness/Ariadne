@@ -15,9 +15,10 @@ const SENSORS = {
 export function discovery() {
   const common = (id, name) => ({ name, unique_id: id, device: DEVICE });
   const out = {};
+  // Shown as unavailable when no pass has reported for half an hour, instead of an old state that looks fine.
   for (const [id, [name, key, unit]] of Object.entries(SENSORS)) {
     out[`homeassistant/sensor/${id}/config`] = { ...common(id, name), default_entity_id: `sensor.${id}`, state_topic: `${BASE}/state`,
-      value_template: `{{ value_json.${key} }}`, ...(unit ? { unit_of_measurement: unit } : {}) };
+      value_template: `{{ value_json.${key} }}`, expire_after: 1800, ...(unit ? { unit_of_measurement: unit } : {}) };
   }
   // Commands are retained because the watcher is only connected for a moment each run. It clears each one after reading it.
   out['homeassistant/number/a1_mini_plates_remaining/config'] = { ...common('a1_mini_plates_remaining', 'Plates remaining'), default_entity_id: 'number.a1_mini_plate_cycler_plates_remaining',

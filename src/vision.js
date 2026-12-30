@@ -7,7 +7,7 @@ import { certCheck } from './printer.js';
 // Plate check without any outside service. Each frame is compared with pictures of this same plate when it was empty.
 // "clear" needs a close match. Anything the check cannot place is "unknown", and unknown never prints and never swaps.
 export const W = 320, H = 180, PX = W * H * 3;
-export const LIMITS = { pose: 0.8, front: 0.6, diff: 14, clear: 0.0015, occupied: 0.006, minMean: 25, maxMean: 235, minSpread: 8 };
+export const LIMITS = { pose: 0.8, front: 0.6, light: 1.25, whole: 0.7, diff: 14, clear: 0.0015, occupied: 0.006, minMean: 25, maxMean: 235, minSpread: 8 };
 
 // The part of the picture the check looks at: the plate and a margin round it, in the picture's own shape. A plate that is small in the
 // picture is then read at the camera's full detail. Takes corners as fractions of the whole picture; an existing box is kept.
@@ -122,13 +122,16 @@ function correlation(a, b, px) {
 }
 const median = (v) => { const s = Float32Array.from(v).sort(); return s[s.length >> 1]; };
 
+// How much brighter or darker each color of one picture is than in another, over the given area.
+const gains = (a, b, px) => [0, 1, 2].map((c) => {
+  const r = [];
+  for (let i = 0; i < px.length; i += 3) r.push((a[px[i] * 3 + c] + 4) / (b[px[i] * 3 + c] + 4));
+  return Math.min(2.5, Math.max(0.4, median(r)));
+});
+const apart = (a, b, px, gain) => { let n = 0; for (const p of px) for (let c = 0; c < 3; c++) if (Math.abs((a[p * 3 + c] + 4) - (b[p * 3 + c] + 4) * gain[c]) > LIMITS.diff / 2) { n++; break; } return n / px.length; };
+
 // Share of the plate covered by the largest single patch that differs, after evening out overall brightness.
-function largestPatch(a, b, px) {
-  const gain = [0, 1, 2].map((c) => {
-    const r = [];
-    for (let i = 0; i < px.length; i += 3) r.push((a[px[i] * 3 + c] + 4) / (b[px[i] * 3 + c] + 4));
-    return Math.min(2.5, Math.max(0.4, median(r)));
-  });
+function largestPatch(a, b, px, gain = gains(a, b, px)) {
   const hit = new Uint8Array(W * H);
   for (const p of px) {
     let d = 0;
@@ -153,18 +156,22 @@ function largestPatch(a, b, px) {
 // The bed slides, so each reference picture may carry its own corners (view.plates); view.plate is the default.
 export function judge(frame, view, refs, lastPrint = null) {
   const f = blur(frame), at = refs.map((r, i) => ({ r: blur(r), ...regions(view.plates?.[i] || view.plate) }));
-  const light = stats(f, at[0].plate);
-  if (light.mean < LIMITS.minMean || light.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
+  const seen = stats(f, at[0].plate);
+  if (seen.mean < LIMITS.minMean || seen.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
   if (stats(f, at[0].around).sd < LIMITS.minSpread) return { verdict: 'unknown', why: 'picture has no detail' };
   const posed = at.map((x) => ({ ...x, pose: correlation(f, x.r, x.around), bed: stats(x.r, x.front).sd < LIMITS.minSpread ? 1 : correlation(f, x.r, x.front) }))
     .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => ({ ...x, patch: largestPatch(f, x.r, x.plate) }));
   if (!posed.length) return { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' };
   const best = posed.reduce((a, b) => (b.patch < a.patch ? b : a)), { patch, plate, around } = best;
-  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3) };
+  // The room tells how the light changed. The plate has to have changed with it, or this is not the plate in the empty pictures.
+  const room = gains(f, best.r, around), own = gains(f, best.r, plate), light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
+  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3) };
+  if (light > LIMITS.light && apart(f, best.r, plate, room) >= LIMITS.whole) return { verdict: 'unknown', why: 'this does not look like the plate in the empty pictures, so the plate may be missing', ...out };
   if (patch >= LIMITS.occupied) return { verdict: 'occupied', why: 'something is on the plate', ...out };
   if (patch > LIMITS.clear) return { verdict: 'unknown', why: 'there may be something small on the plate', ...out };
+  if (light > LIMITS.light) return { verdict: 'unknown', why: 'the light on the plate is not like the light around it', ...out };
   if (lastPrint && correlation(f, blur(lastPrint), around) >= LIMITS.pose && largestPatch(f, blur(lastPrint), plate) <= LIMITS.clear) {
-    return { verdict: 'unknown', why: 'plate looks the same as when the last print finished', ...out };
+    return { verdict: 'unknown', why: 'the plate looks the same as when the last print ended; press Plate cleared if it is empty', ...out };
   }
   return { verdict: 'clear', why: 'plate matches its empty pictures', ...out };
 }
@@ -177,19 +184,23 @@ export function combine(results) {
   return results.every((r) => r.verdict === first) ? results[0] : { verdict: 'unknown', why: 'pictures disagree with each other' };
 }
 
+// Raised when the proof asks for more than it did, so an older proof no longer counts.
+const PROOF = 2;
+
 export class PlateCheck {
   constructor(cfg, { grab } = {}) {
     this.cfg = cfg;
     this.dir = join(cfg.stateDir, 'vision');
     this.grab = grab || ((name, box) => (name === 'printer' ? printerFrame(cfg.printer).then((jpg) => decode(jpg, { box })) : decode(cfg.camera.url, { box })));
-    this.setup = readJson(join(this.dir, 'setup.json'), { views: {}, proven: false });
+    // A damaged file counts as not set up, which keeps live printing off.
+    this.setup = readJson(join(this.dir, 'setup.json'), { views: {}, proven: false }, () => {});
   }
 
   save() { writeJsonAtomic(join(this.dir, 'setup.json'), this.setup); }
   image(name) { return readFileSync(join(this.dir, name)); }
   store(name, img) { mkdirSync(this.dir, { recursive: true }); writeFileSync(join(this.dir, name), img, { mode: 0o600 }); }
   // The plate camera must be set up and proven. The printer's own camera joins only once it is set up too.
-  get ready() { return !!this.setup.proven && !!this.setup.views.plate?.refs.length; }
+  get ready() { return this.setup.proven === PROOF && !!this.setup.views.plate?.refs.length; }
 
   // img is already cut to the view's box. plate: the corners inside that box, given again when the bed stands somewhere else.
   addReference(viewName, img, plate, box) {
@@ -214,14 +225,16 @@ export class PlateCheck {
     const report = samples.map((s) => ({ name: s.name, view: s.view, label: s.label, ...this.judge(s.view, s.img) }));
     const problems = [];
     for (const view of Object.keys(this.setup.views)) {
-      const mine = report.filter((r) => r.view === view), clear = mine.filter((r) => r.label === 'clear'), full = mine.filter((r) => r.label === 'occupied');
+      const mine = report.filter((r) => r.view === view), clear = mine.filter((r) => r.label === 'clear'), full = mine.filter((r) => r.label === 'occupied'), missing = mine.filter((r) => r.label === 'missing');
       if (clear.length < 5 || full.length < 10) problems.push(`${view}: needs at least 5 clear and 10 not-clear pictures`);
+      if (missing.length < 3) problems.push(`${view}: needs at least 3 pictures with no plate on the bed`);
+      if (missing.some((r) => r.verdict === 'clear')) problems.push(`${view}: called a bed with no plate clear`);
       if (full.some((r) => r.verdict === 'clear')) problems.push(`${view}: called a plate with a part on it clear`);
       if (clear.some((r) => r.verdict === 'occupied')) problems.push(`${view}: called an empty plate not clear`);
       if (clear.filter((r) => r.verdict === 'clear').length < clear.length * 0.8) problems.push(`${view}: too often unsure about an empty plate`);
     }
     if (!this.setup.views.plate) problems.push('plate camera is not set up');
-    this.setup.proven = !problems.length; this.setup.provenAt = problems.length ? null : new Date().toISOString(); this.save();
+    this.setup.proven = problems.length ? false : PROOF; this.setup.provenAt = problems.length ? null : new Date().toISOString(); this.save();
     return { ok: !problems.length, problems, report };
   }
 
@@ -254,9 +267,12 @@ export class PlateCheck {
     } catch { return null; }
   }
 
-  async rememberFinishedPrint() {
+  // True once every view has its picture. The caller waits until then.
+  async rememberLastPrint() {
+    let all = true;
     for (const view of Object.keys(this.setup.views)) {
-      try { this.store(`${view}-last-print.rgb`, await this.grab(view, this.setup.views[view].box)); } catch { /* the plain check still applies */ }
+      try { this.store(`${view}-last-print.rgb`, await this.grab(view, this.setup.views[view].box)); } catch { all = false; }
     }
+    return all;
   }
 }

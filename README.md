@@ -20,7 +20,9 @@ A systemd timer runs `ariadne tick` every two minutes.
 | unsure, dark, camera moved or offline | nothing; it waits and sends an alert |
 | still not clear after a swap | stops until someone presses Resume |
 
-It never swaps while a print is running or paused, with a warm bed, with no plates left, with a changed swap file, or when the printer has lost its position. Homing onto a finished part would crash the nozzle, so that last one always needs a person.
+The printer is checked again right before a start command goes out. It never swaps while a print is running or paused, with a warm bed, with no plates left, with a changed swap file, or when the printer has lost its position. Homing onto a finished part would crash the nozzle, so that last one always needs a person.
+
+A job that arrives while Ariadne is in test mode stays a test. To print it after going live, send it again under a new number.
 
 A start command is sent once. If the reply is lost, Ariadne watches what the printer does and never sends it again.
 
@@ -62,13 +64,14 @@ deploy/setup.sh find
 
 ### Home Assistant
 
-The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. Without a broker login, `ARIADNE_HA_URL` and `ARIADNE_HA_TOKEN` do the same through Home Assistant's web address, except that the plate count is then set with `ariadne plates`. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
+The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. Without a broker login, `ARIADNE_HA_URL` and `ARIADNE_HA_TOKEN` do the same through Home Assistant's web address, except that the plate count is then set with `ariadne plates`. The entities turn unavailable when Ariadne has not reported for half an hour. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
 
 ### Teach it the plate
 
 1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the whole picture, 0 to 1. The check then zooms in on the plate. The bed slides, so take empty pictures wherever it comes to rest (after power-on, a print and a swap) and give each its own corners; anywhere else reads as unknown and nothing prints.
 2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament, one close to the plate's own color, and the smallest part you print). `ariadne plate snap check/occupied 12 15` takes one every 15 seconds while you move parts around.
-3. `ariadne plate prove check`. One part mistaken for a clear plate fails it, and live printing stays off until it passes.
+3. Take the plate off the bed and put 3 or more pictures of that in `check/missing`, in day and night light.
+4. `ariadne plate prove check`. One part or bare bed mistaken for a clear plate fails it, and live printing stays off until it passes.
 
 Pictures from the printer's own camera, with names starting `printer`, can be added the same way as a second view.
 

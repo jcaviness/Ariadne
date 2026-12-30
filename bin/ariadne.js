@@ -16,7 +16,7 @@ const HELP = `ariadne tick                       one pass (the timer runs this)
 ariadne doctor                     what works and what is still missing; sends nothing that moves or heats
 ariadne plate snap <folder> [count] [seconds]  save pictures from the plate camera in a folder on this machine, that far apart
 ariadne plate reference <view> <picture...> [--corners x,y x,y x,y x,y]
-ariadne plate prove <folder>       folder has clear/ and occupied/, file names start with the view name
+ariadne plate prove <folder>       folder has clear/, occupied/ and missing/ (no plate on the bed), file names start with the view name
 ariadne plate check                look at the plate now
 ariadne plates <0-10>              spare plates in the changer
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
@@ -64,7 +64,7 @@ async function plateCommand() {
     console.log(`${files.length} reference pictures added. Run "plate prove" next.`);
   } else if (sub === 'prove') {
     const samples = [];
-    for (const label of ['clear', 'occupied']) for (const f of readdirSync(join(rest[0], label)).filter((x) => PIC.test(x))) {
+    for (const label of ['clear', 'occupied', 'missing']) for (const f of existsSync(join(rest[0], label)) ? readdirSync(join(rest[0], label)).filter((x) => PIC.test(x)) : []) {
       const view = f.startsWith('printer') ? 'printer' : 'plate';
       samples.push({ name: f, label, view, img: await decode(join(rest[0], label, f), { box: plate.setup.views[view]?.box }) });
     }

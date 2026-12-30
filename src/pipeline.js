@@ -7,7 +7,9 @@ import { printerReady } from './gate.js';
 import { checkSwapGcode, packGcode, sha256 } from './gcode3mf.js';
 import { liveProblems } from './config.js';
 
-const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, cycledFor: null, occupiedAt: null, alert: '', tries: 0, pressed: {} };
+const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, cycledFor: null, occupiedAt: null, alert: '', tries: 0, needPicture: false, pressed: {} };
+// Two looks at a plate that is not clear only count together when they are this close.
+const LOOKS = [60000, 10 * 60000];
 // The words the Family Board card already understands.
 const BOARD_STATUS = { PREPARE: 'preparing', SLICING: 'preparing', PAUSE: 'paused' };
 const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
@@ -16,16 +18,27 @@ export class Pipeline {
   constructor(cfg, { store, printer, plate, ha = null, prepareJob = prepare, now = Date.now }) {
     Object.assign(this, { cfg, store, printer, plate, ha, prepareJob, now });
     this.path = join(cfg.stateDir, 'state.json');
-    this.state = { ...structuredClone(EMPTY), ...readJson(this.path, {}) };
+    let damaged = false;
+    this.state = { ...structuredClone(EMPTY), ...readJson(this.path, {}, () => { damaged = true; }) };
+    // A job prepared in test mode stays a test, also after live printing is switched on.
+    for (const j of Object.values(this.state.jobs)) if (j.phase === 'ready' && !j.live) j.phase = 'dry_run_ok';
     if (typeof ha === 'function') this.ha = ha(this.state.pressed);
-    this.messages = [];
+    this.messages = []; this.raised = [];
+    if (damaged) { this.state.needPicture = true; this.hold('its saved notes were damaged, so it no longer knows what it printed. Take finished jobs out of the inbox and set the number of spare plates'); }
   }
 
   save() { writeJsonAtomic(this.path, this.state); }
   say(event, data) { this.messages.push({ event, ...data }); log(event, data); }
-  alert(text) { if (this.state.alert !== text) { this.state.alert = text; this.say('alert', { text }); } }
-  hold(why) { this.state.hold = { why, at: new Date(this.now()).toISOString() }; this.alert(`Stopped: ${why}. Press Resume once it is sorted.`); this.save(); }
+  // Alerts are raised again on every pass while their cause lasts, and go away with it. A stop comes first and stays until Resume.
+  alert(text) { if (!this.raised.includes(text)) this.raised.unshift(text); }
+  settle() {
+    const h = this.state.hold, text = [...(h ? [`Stopped: ${h.why}. Press Resume once it is sorted.`] : []), ...this.raised].join(' ');
+    if (text !== this.state.alert) { this.state.alert = text; if (text) this.say('alert', { text }); }
+  }
+  hold(why) { this.state.hold = { why, at: new Date(this.now()).toISOString() }; this.settle(); this.save(); }
+  // Only ends a stop. Pressed at any other time it changes nothing, so it cannot drop a print that is running.
   resume() {
+    if (!this.state.hold) { this.say('nothing_to_resume', {}); return; }
     // A print we lost track of is never started again by itself.
     for (const j of Object.values(this.state.jobs)) if (j.phase === 'printing') j.phase = 'failed';
     Object.assign(this.state, { hold: null, active: null, cycledFor: null, occupiedAt: null, alert: '', tries: 0 });
@@ -35,6 +48,7 @@ export class Pipeline {
 
   // One pass. The timer calls this every two minutes; everything it needs to remember is on disk.
   async tick() {
+    this.raised = [];
     if (this.ha) await this.commands();
     let status = null;
     if (this.cfg.printer.host) {
@@ -45,8 +59,10 @@ export class Pipeline {
       if (this.state.active) await this.follow(status);
       await this.intake();
       if (!this.state.active) plate = await this.next(status);
+    } catch (e) {
+      this.alert('Ariadne ran into a fault and could not finish its last pass.'); throw e;
     } finally {
-      this.save();
+      this.settle(); this.save();
       if (this.ha) await this.publish(status, plate);
     }
     return { status, plate, state: this.state, messages: this.messages };
@@ -56,10 +72,17 @@ export class Pipeline {
     try {
       const c = await this.ha.takeCommands();
       if (c.plates !== undefined && /^\d+(\.0)?$/.test(c.plates)) this.setPlates(Math.min(10, Number(c.plates)));
-      if (c.plate_cleared !== undefined) this.plate.forgetLastPrint();
+      if (c.plate_cleared !== undefined) this.cleared();
       if (c.resume !== undefined) this.resume();
     } catch (e) { this.say('home_assistant_unreachable', { error: e.message }); }
   }
+
+  cleared() {
+    if (this.state.active?.type === 'print' && !this.state.hold) return; // pressed while a print runs, so it says nothing about the plate after it
+    this.plate.forgetLastPrint(); this.state.needPicture = false;
+  }
+  // The plate as the last print left it, finished or not. Nothing prints until there is one, or someone says the plate is clear.
+  async picture() { if (this.state.needPicture && await this.plate.rememberLastPrint()) this.state.needPicture = false; return !this.state.needPicture; }
 
   // Keep track of whatever we last sent to the printer.
   async follow(status) {
@@ -77,16 +100,18 @@ export class Pipeline {
     if (status.state !== 'FINISH') {
       // IDLE can appear for a moment before a new job starts.
       if (status.state === 'IDLE' && this.now() - a.at < 3 * 60000) return;
-      if (a.type === 'print') this.state.jobs[a.jobId].phase = 'failed';
+      const j = a.type === 'print' && this.state.jobs[a.jobId];
+      if (j && j.phase !== 'failed') { j.phase = 'failed'; this.state.needPicture = true; }
+      if (j) await this.picture();
       this.hold(a.type === 'cycle' ? 'the plate swap did not finish' : `print ${a.jobId} did not finish`);
       return;
     }
-    if (a.type === 'cycle') { this.state.cycledFor = a.jobId; this.state.active = null; this.plate.forgetLastPrint(); this.say('plate_swapped', { plates: this.state.plates }); return; }
+    if (a.type === 'cycle') { this.state.cycledFor = a.jobId; this.state.active = null; this.cleared(); this.say('plate_swapped', { plates: this.state.plates }); return; }
     const job = this.state.jobs[a.jobId];
     job.phase = 'done'; job.finishedAt = new Date(this.now()).toISOString();
-    Object.assign(this.state, { active: null, cycledFor: null, occupiedAt: null, alert: '' });
+    Object.assign(this.state, { active: null, cycledFor: null, occupiedAt: null, needPicture: true });
     this.save();
-    await this.plate.rememberFinishedPrint();
+    await this.picture();
     await this.archive(a.jobId);
     this.say('print_done', { job: a.jobId });
   }
@@ -111,8 +136,8 @@ export class Pipeline {
     const raw = await this.store.read('Inbox', f), parsed = parseJob(raw.toString('utf8'));
     if (!parsed.ok) {
       const key = parsed.id && /^[\w-]{1,64}$/.test(parsed.id) ? parsed.id : `bad-${sha256(raw).slice(0, 8)}`;
-      if (this.state.jobs[key]?.hash === sha256(raw)) return;
-      this.state.jobs[key] = { hash: sha256(raw), phase: 'rejected', errors: parsed.errors };
+      // A bad file never replaces what is known about a good job of the same number.
+      if (!this.state.jobs[key] || this.state.jobs[key].phase === 'rejected') this.state.jobs[key] = { hash: sha256(raw), phase: 'rejected', errors: parsed.errors };
       this.alert(`Job ${key} was rejected: ${parsed.errors[0]}.`);
       return;
     }
@@ -120,8 +145,8 @@ export class Pipeline {
     if (!src) { if (!known) this.say('waiting_for_file', { job: id }); return; }
     const source = await this.store.read('Inbox', src), hash = sha256(Buffer.concat([raw, source]));
     if (known?.phase === 'printing' || this.state.active?.jobId === id) return;
-    if (known && known.hash === hash) return;
-    if (known?.phase === 'done') { this.alert(`Job ${id} was already printed. Give a new job its own number.`); known.hash = hash; return; }
+    if (known && known.hash === hash) { if (known.phase === 'rejected') this.alert(`Job ${id} was rejected: ${known.errors[0]}.`); return; }
+    if (known?.phase === 'done') { this.alert(`Job ${id} was already printed. Give a new job its own number.`); return; }
     const work = join(this.cfg.stateDir, 'jobs', id);
     mkdirSync(work, { recursive: true });
     const local = join(work, `source${/\.scad$/i.test(job.source_file) ? '.scad' : '.stl'}`);
@@ -138,7 +163,7 @@ export class Pipeline {
     await this.store.put('Sliced', `${id}.slice_report.json`, Buffer.from(JSON.stringify(report, null, 2)));
     const files2 = [f, src];
     if (!r.ok) { this.state.jobs[id] = { hash, phase: 'rejected', errors: r.errors, files: files2 }; this.alert(`Job ${id} was rejected: ${r.errors[0]}.`); return; }
-    this.state.jobs[id] = { hash, phase: job.mode === 'dry_run_fallback' ? 'dry_run_ok' : 'ready', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, since: this.now() };
+    this.state.jobs[id] = { hash, phase: job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live' ? 'dry_run_ok' : 'ready', live: this.cfg.mode === 'live', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, since: this.now() };
     this.save();
     this.say('sliced', { job: id, minutes: r.sliced?.minutes, mode: job.mode });
   }
@@ -153,6 +178,7 @@ export class Pipeline {
     const ready = printerReady(status, j.job, this.cfg.limits);
     if (ready.block.length) { this.alert(`Job ${id} is waiting: ${ready.block[0]}.`); return null; }
     if (ready.wait.length) { this.say('waiting', { job: id, why: ready.wait[0] }); return null; }
+    if (!(await this.picture())) { this.alert(`Job ${id} is waiting: the camera could not take its picture of the last print.`); return null; }
 
     const plate = await this.plate.check({ useLastPrint: s.cycledFor !== id });
     this.say('plate_check', { job: id, verdict: plate.verdict, why: plate.why });
@@ -165,19 +191,31 @@ export class Pipeline {
     if (plate.verdict === 'clear') { s.occupiedAt = null; await this.print(id, j); return plate; }
     if (s.cycledFor === id) { this.hold(`the new plate did not pass the check (${plate.why})`); return plate; }
     if (plate.verdict !== 'occupied') { s.occupiedAt = null; this.alert(`Job ${id} is waiting: ${plate.why}.`); return plate; }
-    // Seen twice, at least a minute apart, so a hand or a shadow never dumps a plate.
-    if (!s.occupiedAt) { s.occupiedAt = this.now(); return plate; }
-    if (this.now() - s.occupiedAt >= 60000) await this.cycle(id, status);
+    // Seen twice, at least a minute apart and not long ago, so a hand or a shadow never dumps a plate.
+    const ago = this.now() - s.occupiedAt;
+    if (!s.occupiedAt || ago < 0 || ago > LOOKS[1]) { s.occupiedAt = this.now(); return plate; }
+    if (ago >= LOOKS[0]) await this.cycle(id, status);
     return plate;
   }
 
   title(id) { return `ariadne-${id}-${this.now().toString(36)}`; }
 
+  // Asked once more right before the start command: slicing and sending the file can take minutes.
+  notReady(status, job, swap) {
+    const r = printerReady(status, job, this.cfg.limits);
+    return r.block[0] || r.wait[0] || (swap && !status.homed ? 'the printer has lost its position' : null);
+  }
+
   async send(active, name, data, extra) {
-    const s = this.state;
+    const s = this.state, job = s.jobs[active.jobId];
     let sent = false;
     try {
-      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, onSent: () => { sent = true; s.active = active; s.tries = 0; if (active.type === 'cycle') s.plates -= 1; this.save(); } });
+      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, guard: (now) => this.notReady(now, job.job, active.type === 'cycle'), onSent: () => {
+        sent = true; Object.assign(s, { active, tries: 0 });
+        if (active.type === 'cycle') s.plates -= 1; else { job.phase = 'printing'; s.needPicture = true; }
+        this.save();
+      } });
+      if (r.refused) { this.alert(`Job ${active.jobId} is waiting: ${r.refused}.`); return false; }
       if (!r.confirmed) this.say('not_confirmed_yet', { job: active.jobId, type: active.type });
       return true;
     } catch (e) {
@@ -192,7 +230,7 @@ export class Pipeline {
     const data = existsSync(j.file) ? readFileSync(j.file) : Buffer.alloc(0);
     if (sha256(data) !== j.fileSha) { this.hold(`the sliced file for ${id} changed`); return; }
     if (await this.send({ type: 'print', jobId: id, title: this.title(id), at: this.now() }, `${id}.gcode.3mf`, data, { slot: j.job.ams_lite.target_slot })) {
-      j.phase = 'printing'; this.state.alert = ''; this.save(); this.say('print_started', { job: id });
+      this.say('print_started', { job: id });
     }
   }
 
@@ -217,7 +255,7 @@ export class Pipeline {
 
   async publish(status, plate) {
     const s = this.state, slot = (n) => { const t = status?.trays.find((x) => x.slot === n); return t ? (t.type || 'Empty') : 'Unknown'; };
-    const ready = Object.values(s.jobs).filter((j) => j.phase === 'ready').length;
+    const ready = Object.values(s.jobs).filter((j) => j.phase === 'ready' || (this.cfg.mode !== 'live' && j.phase === 'dry_run_ok')).length;
     const view = {
       print_status: status ? BOARD_STATUS[status.state] || status.state.toLowerCase() : 'offline', progress: status?.progress ?? 0, job: status?.job || 'None', remaining: status?.remainingMin ?? 0,
       bed: status?.bedC ?? null, nozzle: status?.nozzleC ?? null, nozzle_mm: status?.nozzleMm ?? null,
