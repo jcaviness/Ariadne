@@ -9,7 +9,7 @@ import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
 import { inspectSliced, checkSwapGcode, extractSwap } from '../src/gcode3mf.js';
 import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
-import { parseNotice, apply, listen } from '../deploy/find.mjs';
+import { parseNotice, apply, listen, neighbours, look } from '../deploy/find.mjs';
 import { buildSettings, flattenProfile, toStl } from '../src/slicer.js';
 import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
@@ -166,4 +166,9 @@ test('find reads the printer\'s own notice, fills the serial number and follows 
   const heard = listen(700, [42021]), { createSocket } = await import('node:dgram'), s = createSocket('udp4');
   setTimeout(() => s.send(notice('127.0.0.1', '0300TESTSERIAL1'), 42021, '127.0.0.1', () => s.close()), 200);
   assert.deepEqual(await heard, [{ host: '127.0.0.1', serial: '0300TESTSERIAL1' }]);
+  const routes = 'Iface Destination Gateway\neth9 00000000 0102A8C0\n', nets = (address) => ({ eth9: [{ family: 'IPv4', address }] });
+  const near = neighbours(routes, nets('10.0.0.9'));
+  assert.equal(near.length, 253); assert.ok(near.includes('10.0.0.254')); assert.ok(!near.includes('10.0.0.9'));
+  assert.deepEqual(neighbours(routes, nets('198.51.100.4')), []); // never outside a home network
+  assert.deepEqual(await look(['127.0.0.1'], 1), []);
 });

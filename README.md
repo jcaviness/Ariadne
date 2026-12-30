@@ -50,7 +50,7 @@ An older Ariadne on the same machine can hand over what it already has saved. Th
 deploy/setup.sh adopt < /path/to/older/ariadne.env
 ```
 
-The printer announces itself on the network every few seconds. This listens for that, fills in its serial number, and corrects the address when the router has given it a new one. It sends the printer nothing:
+The printer announces itself on the network every few seconds. This listens for that, fills in its serial number, and corrects the address when the router has given it a new one. If nothing is heard within the time, it looks through this machine's own home network for the printer's status connection and reads the name on its certificate. It sends the printer no command:
 
 ```sh
 deploy/setup.sh find
