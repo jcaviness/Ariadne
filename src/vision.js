@@ -205,6 +205,7 @@ export class PlateCheck {
 
   judge(viewName, img, lastPrint) {
     const v = this.setup.views[viewName];
+    if (!v?.refs.length) throw new Error(`no empty-plate pictures for the ${viewName} camera yet; run "plate reference" first`);
     return judge(img, v, v.refs.map((r) => this.image(r)), lastPrint);
   }
 

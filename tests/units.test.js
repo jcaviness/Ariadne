@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync } from 'node:fs';
 import { loadEnv } from '../src/envfile.js';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { acquireLock } from '../src/util.js';
 import { parseStl, checkMesh } from '../src/mesh.js';
 import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
@@ -119,6 +120,14 @@ test('the whole command in dry run: job in, sliced file out, nothing sent', asyn
   const cli = (...a) => execFileSync(process.execPath, ['bin/ariadne.js', ...a], { env, encoding: 'utf8' });
   cli('tick'); assert.ok(existsSync(join(box, 'Sliced', `${JOB.job_id}.gcode.3mf`)));
   const s = JSON.parse(cli('status')); assert.equal(s.mode, 'dry_run'); assert.ok(!/print|sent/i.test(s.jobs[JOB.job_id]) || /would|dry/i.test(JSON.stringify(s)), JSON.stringify(s));
+});
+test('a command typed by hand waits for a pass in progress; a second pass leaves', async () => {
+  const d = tmp(), env = { PATH: process.env.PATH, HOME: d, ARIADNE_STATE_DIR: join(d, 'state') };
+  const cli = (a) => new Promise((ok) => execFile(process.execPath, ['bin/ariadne.js', a], { env }, (e, out) => ok(out)));
+  const release = acquireLock(join(d, 'state', 'lock'));
+  assert.match(await cli('tick'), /already_running/);
+  const waiting = cli('status'); setTimeout(release, 900);
+  assert.equal(JSON.parse(await waiting).mode, 'dry_run');
 });
 test('settings file: taken as written, refused when others can read it', () => {
   const d = tmp(), f = join(d, 'a.env');

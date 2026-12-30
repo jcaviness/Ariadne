@@ -25,7 +25,7 @@ ariadne resume                     carry on after a stop
 ariadne status`;
 
 const cfg = loadConfig(loadEnv()), [cmd, sub, ...rest] = process.argv.slice(2);
-const plate = new PlateCheck(cfg);
+let plate; // read after the lock is held, so it is never out of date
 const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: (memory) => openHa(cfg, memory) });
 const PIC = /\.(jpe?g|png|bmp)$/i;
 
@@ -90,8 +90,12 @@ async function main() {
   if (cmd === 'swapfrom') { try { process.stdout.write(extractSwap(readFileSync(sub, 'utf8'))); return 0; } catch (e) { console.log(e.message); return 1; } }
   if (cmd === 'swapfile') { const t = readFileSync(sub, 'utf8'), c = checkSwapGcode(t); console.log(c.ok ? `ok ${sha256(t)}` : c.errors.join('\n')); return c.ok ? 0 : 1; }
   if (!['tick', 'doctor', 'plate', 'plates', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
-  const release = acquireLock(join(cfg.stateDir, 'lock'));
-  if (!release) { log('already_running'); return 0; }
+  if (cmd === 'plate' && sub === 'snap') return await plateCommand(); // only reads the camera, so it never holds up a print
+  // A pass from the timer leaves when another one is running. A command typed by hand waits its turn.
+  let release = acquireLock(join(cfg.stateDir, 'lock'));
+  for (let i = 0; !release && cmd !== 'tick' && i < 180; i++) { await new Promise((ok) => setTimeout(ok, 500)); release = acquireLock(join(cfg.stateDir, 'lock')); }
+  if (!release) { log('already_running'); return cmd === 'tick' ? 0 : 1; }
+  plate = new PlateCheck(cfg);
   try {
     if (cmd === 'tick') { await pipeline().tick(); return 0; }
     if (cmd === 'doctor') return await doctor();
