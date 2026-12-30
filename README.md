@@ -50,6 +50,12 @@ An older Ariadne on the same machine can hand over what it already has saved. Th
 deploy/setup.sh adopt < /path/to/older/ariadne.env
 ```
 
+The printer announces itself on the network every few seconds. This listens for that, fills in its serial number, and corrects the address when the router has given it a new one. It sends the printer nothing:
+
+```sh
+deploy/setup.sh find
+```
+
 `deploy/setup.sh remove` takes the timer out again.
 
 `ariadne doctor` says what works and what is missing. It sends nothing that heats or moves the printer.

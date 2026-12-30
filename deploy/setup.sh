@@ -5,6 +5,7 @@
 #   trial     slice the test spinning top with the real slicer and print nothing
 #   connect   type the printer, camera, Home Assistant or Drive logins on this machine
 #   adopt     fill empty settings from an older Ariadne's settings, given on stdin; shows names, never values
+#   find      listen for the printer on this network and fill in its serial number and address; sends it nothing
 #   swap      take the plate swap moves out of the plate changer maker's own self-test G-code and check them
 #   remove    take out what install added; programs, settings and job files stay
 set -euo pipefail
@@ -199,6 +200,11 @@ adopt() {
   node "$SRC/deploy/adopt.mjs" "$ENVF"
 }
 
+find_printer() {
+  [ -f "$ENVF" ] || die "run install first"
+  node "$SRC/deploy/find.mjs" "$ENVF" "${1:-40}"
+}
+
 swap() { # the changer stays switched off; ARIADNE_CYCLER_ENABLED is a separate decision
   [ -f "$ENVF" ] || die "run install first"
   [ -f "${1:-}" ] || die "give the maker's G-code file"
@@ -217,6 +223,6 @@ remove() {
 }
 
 case ${1:-check} in
-  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; adopt) adopt ;; swap) swap "${2:-}" ;; remove) remove ;;
-  *) die "use check, install, trial, connect, adopt, swap or remove" ;;
+  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; adopt) adopt ;; find) find_printer "${2:-}" ;; swap) swap "${2:-}" ;; remove) remove ;;
+  *) die "use check, install, trial, connect, adopt, find, swap or remove" ;;
 esac

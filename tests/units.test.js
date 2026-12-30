@@ -9,6 +9,7 @@ import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
 import { inspectSliced, checkSwapGcode, extractSwap } from '../src/gcode3mf.js';
 import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
+import { parseNotice, apply, listen } from '../deploy/find.mjs';
 import { buildSettings, flattenProfile, toStl } from '../src/slicer.js';
 import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
@@ -147,4 +148,22 @@ test('older settings are carried over by name only, into empty places only', () 
   assert.match(r.text, /^ARIADNE_CAMERA_URL=rtsp:\/\/zz%20user/m); assert.match(r.text, /^ARIADNE_PRINTER_HOST=mine\.invalid$/m); assert.match(r.text, /^ARIADNE_HA_TOKEN=zz-token$/m);
   assert.deepEqual(r.report, ['carried  ARIADNE_CAMERA_URL', 'kept     ARIADNE_PRINTER_HOST, already set here', 'carried  ARIADNE_HA_URL', 'carried  ARIADNE_HA_TOKEN']);
   assert.ok(!r.report.join().includes('zz'));
+});
+
+test('find reads the printer\'s own notice, fills the serial number and follows a changed address', async () => {
+  const notice = (host, usn, model = 'N1') => `NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nLocation: ${host}\r\nNT: urn:bambulab-com:device:3dprinter:1\r\nUSN: ${usn}\r\nDevModel.bambu.com: ${model}\r\n\r\n`;
+  assert.deepEqual(parseNotice(notice('192.0.2.7', '0300TESTSERIAL1')), { host: '192.0.2.7', serial: '0300TESTSERIAL1' });
+  assert.equal(parseNotice(notice('192.0.2.7', '0300TESTSERIAL1', 'C11')), null);
+  assert.equal(parseNotice('hello'), null);
+  const one = [{ host: '192.0.2.7', serial: '0300TESTSERIAL1' }], two = [...one, { host: '192.0.2.8', serial: '0300TESTSERIAL2' }];
+  const env = 'ARIADNE_PRINTER_HOST=192.0.2.5\nARIADNE_PRINTER_SERIAL=\n', r = apply(env, one);
+  assert.match(r.text, /HOST=192\.0\.2\.7\nARIADNE_PRINTER_SERIAL=0300TESTSERIAL1/);
+  assert.doesNotMatch(r.report.join('\n'), /192|0300/);
+  assert.match(apply(env, two).report[0], /^STOP/);
+  assert.equal(apply(env, two).text, env);
+  assert.match(apply(r.text, [two[1]]).report[0], /^STOP/);
+  assert.match(apply(env, []).report[0], /^missing/);
+  const heard = listen(700, [42021]), { createSocket } = await import('node:dgram'), s = createSocket('udp4');
+  setTimeout(() => s.send(notice('127.0.0.1', '0300TESTSERIAL1'), 42021, '127.0.0.1', () => s.close()), 200);
+  assert.deepEqual(await heard, [{ host: '127.0.0.1', serial: '0300TESTSERIAL1' }]);
 });
