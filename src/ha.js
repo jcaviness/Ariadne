@@ -29,9 +29,14 @@ export function discovery() {
   return out;
 }
 
+// The broker when one is set, else Home Assistant's web address, else nothing.
+export const openHa = (cfg, memory) => (cfg.mqtt.host ? new HomeAssistant(cfg.mqtt) : cfg.ha.url && cfg.ha.token ? new HomeAssistantWeb(cfg.ha, memory) : null);
+
 export class HomeAssistant {
   constructor(cfg) { this.cfg = cfg; }
   connect() { return Mqtt.connect({ ...this.cfg, clientId: `ariadne-${process.pid}` }); }
+
+  async test() { (await this.connect()).end(); }
 
   async takeCommands() {
     const c = await this.connect(), got = {};
@@ -51,5 +56,46 @@ export class HomeAssistant {
       await c.publish(`${BASE}/state`, state, { retain: true });
       if (jpeg) await c.publish(`${BASE}/plate.jpg`, jpeg, { retain: true });
     } finally { c.end(); }
+  }
+}
+
+// The same entities through Home Assistant's own web address and an access token, for a home where Ariadne has no broker login.
+// Home Assistant passes each message to its broker. Pressed buttons are read back as the time of their last press.
+export class HomeAssistantWeb {
+  constructor(cfg, memory = {}) { this.cfg = cfg; this.memory = memory; }
+
+  async call(path, body) {
+    let r;
+    try {
+      r = await fetch(`${this.cfg.url}/api/${path}`, { method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(10000),
+        headers: { authorization: `Bearer ${this.cfg.token}`, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    } catch { throw new Error('Home Assistant cannot be reached'); }
+    if (r.status === 404 && !body) return null;
+    if (!r.ok) throw new Error(`Home Assistant answered ${r.status}`);
+    return r.json();
+  }
+
+  async test() { await this.call('config'); }
+
+  async takeCommands() {
+    const got = {};
+    for (const [id, cmd] of [['button.a1_mini_clear_plate', 'plate_cleared'], ['button.ariadne_resume', 'resume']]) {
+      const s = await this.call(`states/${id}`);
+      if (!s || s.state === 'unavailable') continue;
+      const at = Date.parse(s.state) || 0; // 0 while it has never been pressed
+      if (this.memory[cmd] !== undefined && at > this.memory[cmd]) got[cmd] = 'PRESS';
+      this.memory[cmd] = at;
+    }
+    return got;
+  }
+
+  async publish(state, jpeg) {
+    const send = (topic, v) => this.call('services/mqtt/publish', { topic, payload: typeof v === 'string' ? v : JSON.stringify(v), retain: true });
+    for (const [t, v] of Object.entries(discovery())) {
+      if (t.includes('/number/')) continue; // a typed number cannot be read back this way; "ariadne plates" sets it
+      await send(t, t.includes('/image/') ? { ...v, image_encoding: 'b64' } : v);
+    }
+    await send(`${BASE}/state`, state);
+    if (jpeg) await send(`${BASE}/plate.jpg`, jpeg.toString('base64'));
   }
 }

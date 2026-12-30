@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { parseStl, checkMesh } from '../src/mesh.js';
 import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
-import { inspectSliced, checkSwapGcode } from '../src/gcode3mf.js';
+import { inspectSliced, checkSwapGcode, extractSwap } from '../src/gcode3mf.js';
+import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
 import { buildSettings, flattenProfile, toStl } from '../src/slicer.js';
 import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
@@ -125,4 +126,25 @@ test('settings file: taken as written, refused when others can read it', () => {
   assert.equal(e.ARIADNE_X, 'a b$HOME#"\\=c'); assert.equal(e.ARIADNE_MODE, 'live');
   chmodSync(f, 0o644); assert.throws(() => loadEnv({ ARIADNE_ENV_FILE: f }), /chmod 600/);
   assert.deepEqual(loadEnv({ ARIADNE_ENV_FILE: join(d, 'none'), A: '1' }), { ARIADNE_ENV_FILE: join(d, 'none'), A: '1' });
+});
+
+test('the plate swap comes out of a repeated self-test, or not at all', () => {
+  const block = (n, extra = '') => `;swap start ${n}\r\nG0 X-10 F5000;  park \\n\r\n\\n\r\nG0 Z186 ;\r\nG0 Y120 F500; lift \\\r\nG4 P500; wait\r\nG0 Y-5 F200\r\n${extra};swap end\r\nM73 P10\r\n`;
+  const out = extractSwap(`G28\r\n${block(1, 'G28 Z P0 T300\r\n')}${block(2)}${block(3)}`);
+  assert.equal(out, 'G90\nG0 X-10 F5000\nG0 Z186\nG0 Y120 F500\nG4 P500\nG0 Y-5 F200\nM400\n');
+  assert.equal(checkSwapGcode(out).ok, true);
+  assert.throws(() => extractSwap(block(1)), /no repeated/);
+  assert.throws(() => extractSwap(block(2) + block(3).replace('Y120', 'Y121')), /differ/);
+  assert.throws(() => extractSwap(block(2, 'M104 S200\r\n') + block(3, 'M104 S200\r\n')), /heats/);
+});
+
+test('older settings are carried over by name only, into empty places only', () => {
+  const old = parseOld('# old\nTAPO_CAMERA_IP=zz.invalid\nTAPO_CAMERA_USER="zz user"\nTAPO_CAMERA_PASS=\'zz p@$s#\'\nTAPO_CAMERA_RTSP_HD=rtsp://${TAPO_CAMERA_IP}/x\nexport BAMBU_HOST=printer.invalid # note\nBAMBU_PASS=\nHA_URL=http://ha.invalid:8123/api/\nHA_TOKEN=zz-token\n');
+  assert.equal(old.TAPO_CAMERA_RTSP_HD, '');
+  const got = carryOver(old);
+  assert.deepEqual(got, { ARIADNE_CAMERA_URL: 'rtsp://zz%20user:zz%20p%40%24s%23@zz.invalid:554/stream1', ARIADNE_PRINTER_HOST: 'printer.invalid', ARIADNE_HA_URL: 'http://ha.invalid:8123', ARIADNE_HA_TOKEN: 'zz-token' });
+  const r = fill('ARIADNE_CAMERA_URL=\nARIADNE_PRINTER_HOST=mine.invalid\n', got);
+  assert.match(r.text, /^ARIADNE_CAMERA_URL=rtsp:\/\/zz%20user/m); assert.match(r.text, /^ARIADNE_PRINTER_HOST=mine\.invalid$/m); assert.match(r.text, /^ARIADNE_HA_TOKEN=zz-token$/m);
+  assert.deepEqual(r.report, ['carried  ARIADNE_CAMERA_URL', 'kept     ARIADNE_PRINTER_HOST, already set here', 'carried  ARIADNE_HA_URL', 'carried  ARIADNE_HA_TOKEN']);
+  assert.ok(!r.report.join().includes('zz'));
 });

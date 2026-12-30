@@ -2,13 +2,14 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import tls from 'node:tls';
+import { createServer } from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { writeFileSync, readFileSync, cpSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { Mqtt } from '../src/mqtt.js';
 import { Printer } from '../src/printer.js';
-import { HomeAssistant, discovery } from '../src/ha.js';
+import { HomeAssistant, HomeAssistantWeb, discovery } from '../src/ha.js';
 import { decode } from '../src/vision.js';
 import { parseStl, checkMesh } from '../src/mesh.js';
 import { toStl } from '../src/slicer.js';
@@ -102,6 +103,35 @@ test('Home Assistant: entities, state, picture, and buttons read once', opt, asy
   assert.deepEqual(await ha.takeCommands(), { resume: 'PRESS' });
   assert.deepEqual(await ha.takeCommands(), {});
   c.end();
+});
+
+test('Home Assistant through its web address: same entities, a button press is taken once, the token stays out of errors', async () => {
+  const sent = {}, states = {}, TOKEN = 'zz-not-a-token';
+  const srv = createServer((q, r) => {
+    if (q.headers.authorization !== `Bearer ${TOKEN}`) { r.writeHead(401).end(); return; }
+    let b = ''; q.on('data', (d) => { b += d; }).on('end', () => {
+      if (q.method === 'POST') { const m = JSON.parse(b); assert.equal(q.url, '/api/services/mqtt/publish'); assert.equal(m.retain, true); sent[m.topic] = m.payload; r.end('[]'); return; }
+      if (q.url === '/api/config') { r.end('{}'); return; }
+      const s = states[q.url.split('/').pop()]; if (s) r.end(JSON.stringify({ state: s })); else r.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${srv.address().port}`, memory = {}, ha = new HomeAssistantWeb({ url, token: TOKEN }, memory);
+  await ha.test();
+  assert.deepEqual(await ha.takeCommands(), {});
+  await ha.publish({ print_status: 'idle' }, Buffer.from([0xff, 0xd8, 1]));
+  assert.equal(JSON.parse(sent['ariadne/state']).print_status, 'idle');
+  assert.deepEqual(Buffer.from(sent['ariadne/plate.jpg'], 'base64'), Buffer.from([0xff, 0xd8, 1]));
+  assert.equal(JSON.parse(sent['homeassistant/image/a1_mini_camera/config']).image_encoding, 'b64');
+  assert.ok(!Object.keys(sent).some((t) => t.includes('/number/')));
+  states['button.ariadne_resume'] = 'unknown'; assert.deepEqual(await ha.takeCommands(), {});
+  states['button.ariadne_resume'] = '2026-01-01T00:00:00+00:00';
+  assert.deepEqual(await ha.takeCommands(), { resume: 'PRESS' }); assert.deepEqual(await ha.takeCommands(), {});
+  states['button.ariadne_resume'] = '2026-01-01T00:01:00+00:00';
+  assert.deepEqual(await new HomeAssistantWeb({ url, token: TOKEN }, { ...memory }).takeCommands(), { resume: 'PRESS' });
+  await assert.rejects(new HomeAssistantWeb({ url, token: 'zz-wrong' }).test(), (e) => /401/.test(e.message) && !e.message.includes('zz-wrong'));
+  srv.close();
+  await assert.rejects(ha.test(), (e) => /cannot be reached/.test(e.message) && !e.message.includes(TOKEN));
 });
 
 test('picture decoding, and no camera address in the error', opt, async () => {

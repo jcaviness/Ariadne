@@ -4,6 +4,8 @@
 #   install   add what is missing, then start the timer in test mode on a local folder
 #   trial     slice the test spinning top with the real slicer and print nothing
 #   connect   type the printer, camera, Home Assistant or Drive logins on this machine
+#   adopt     fill empty settings from an older Ariadne's settings, given on stdin; shows names, never values
+#   swap      take the plate swap moves out of the plate changer maker's own self-test G-code and check them
 #   remove    take out what install added; programs, settings and job files stay
 set -euo pipefail
 umask 077
@@ -191,6 +193,22 @@ connect() {
   node "$SRC/bin/ariadne.js" doctor || true
 }
 
+adopt() {
+  [ -f "$ENVF" ] || die "run install first"
+  [ ! -t 0 ] || die "give the older settings on stdin: deploy/setup.sh adopt < old.env"
+  node "$SRC/deploy/adopt.mjs" "$ENVF"
+}
+
+swap() { # the changer stays switched off; ARIADNE_CYCLER_ENABLED is a separate decision
+  [ -f "$ENVF" ] || die "run install first"
+  [ -f "${1:-}" ] || die "give the maker's G-code file"
+  local out r; out=$CONF/plate-swap.gcode
+  node "$SRC/bin/ariadne.js" swapfrom "$1" > "$out.new" || { r=$(cat "$out.new"); unlink "$out.new"; die "$r"; }
+  mv "$out.new" "$out"; r=$(node "$SRC/bin/ariadne.js" swapfile "$out") || die "$r"
+  echo "$out" | set_env ARIADNE_CYCLER_GCODE; echo "${r#ok }" | set_env ARIADNE_CYCLER_GCODE_SHA256
+  say "done     swap moves saved and checked: $(grep -c . "$out") lines, fingerprint ${r#ok }"
+}
+
 remove() {
   systemctl --user disable --now ariadne-watcher.timer 2>/dev/null || true
   local f; for f in service timer; do [ ! -f "$UNITS/ariadne-watcher.$f" ] || unlink "$UNITS/ariadne-watcher.$f"; done
@@ -199,6 +217,6 @@ remove() {
 }
 
 case ${1:-check} in
-  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; remove) remove ;;
-  *) die "use check, install, trial, connect or remove" ;;
+  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; adopt) adopt ;; swap) swap "${2:-}" ;; remove) remove ;;
+  *) die "use check, install, trial, connect, adopt, swap or remove" ;;
 esac

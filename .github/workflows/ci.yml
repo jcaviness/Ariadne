@@ -58,6 +58,10 @@ jobs:
           grep -qx 'ARIADNE_CAMERA_URL=rtsp://zz%20user:zz%20p%40ss%3A%2Fw%23rd@zz.invalid:554/stream1' "$F"
           ! grep -qE 'p@ss|p%40ss' "$RUNNER_TEMP/out"
           deploy/setup.sh install; grep -q zz.invalid "$F"
+          printf 'BAMBU_HOST=127.0.0.1\nHA_URL=http://zzha.invalid:8123\nHA_TOKEN=zztoken\nTAPO_CAMERA_IP=zzcam.invalid\nTAPO_CAMERA_USER=zzu\nTAPO_CAMERA_PASS=zzp\n' | deploy/setup.sh adopt | tee "$RUNNER_TEMP/adopt"
+          grep -qx 'ARIADNE_HA_TOKEN=zztoken' "$F"; grep -q '@zz.invalid' "$F"; ! grep -q zz "$RUNNER_TEMP/adopt"; test "$(stat -c %a "$F")" = 600
+          for i in 1 2 3; do printf ';swap start %s\nG0 X-10 F5000 ; park\nG0 Z175\nG0 Y182\nG0 Y-5 F200\n;swap end\n' $i; done > "$RUNNER_TEMP/selftest.gcode"
+          deploy/setup.sh swap "$RUNNER_TEMP/selftest.gcode"; grep -qE '^ARIADNE_CYCLER_GCODE_SHA256=[0-9a-f]{64}$' "$F"; ! grep -qx ARIADNE_CYCLER_ENABLED=true "$F"
           systemctl --user start ariadne-watcher.service; systemctl --user is-active ariadne-watcher.timer
           node bin/ariadne.js status; deploy/setup.sh check
           deploy/setup.sh remove; ! systemctl --user cat ariadne-watcher.timer 2>/dev/null; test -f "$F"

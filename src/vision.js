@@ -19,6 +19,12 @@ export async function decode(input, { timeoutMs = 20000 } = {}) {
   return r.stdout;
 }
 
+// One full-size picture saved on this machine, for setting the check up. Same rule on ffmpeg's own message.
+export async function snap(url, file, { timeoutMs = 20000 } = {}) {
+  const r = await run('ffmpeg', ['-nostdin', '-v', 'error', ...(/^rtsps?:/.test(url) ? ['-rtsp_transport', 'tcp'] : []), '-i', url, '-frames:v', '1', '-q:v', '2', '-y', file], { timeoutMs });
+  if (r.code !== 0) throw new Error('no picture from the camera');
+}
+
 // The printer's built-in camera: JPEG frames over TLS on port 6000.
 export function printerFrame(cfg, { port = 6000, timeoutMs = 15000 } = {}) {
   return new Promise((resolve, reject) => {

@@ -1,30 +1,32 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync, existsSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, run, log } from '../src/util.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { loadEnv } from '../src/envfile.js';
 import { Pipeline } from '../src/pipeline.js';
-import { PlateCheck, decode } from '../src/vision.js';
+import { PlateCheck, decode, snap } from '../src/vision.js';
 import { Printer } from '../src/printer.js';
-import { HomeAssistant } from '../src/ha.js';
+import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
 import { buildSettings } from '../src/slicer.js';
-import { checkSwapGcode, sha256 } from '../src/gcode3mf.js';
+import { checkSwapGcode, extractSwap, sha256 } from '../src/gcode3mf.js';
 
 const HELP = `ariadne tick                       one pass (the timer runs this)
 ariadne doctor                     what works and what is still missing; sends nothing that moves or heats
+ariadne plate snap <folder> [count]  save pictures from the plate camera in a folder on this machine
 ariadne plate reference <view> <picture...> [--corners x,y x,y x,y x,y]
 ariadne plate prove <folder>       folder has clear/ and occupied/, file names start with the view name
 ariadne plate check                look at the plate now
 ariadne plates <0-10>              spare plates in the changer
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
+ariadne swapfrom <file>            print the swap moves found in the maker's self-test G-code
 ariadne resume                     carry on after a stop
 ariadne status`;
 
 const cfg = loadConfig(loadEnv()), [cmd, sub, ...rest] = process.argv.slice(2);
 const plate = new PlateCheck(cfg);
-const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: cfg.mqtt.host ? new HomeAssistant(cfg.mqtt) : null });
+const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: (memory) => openHa(cfg, memory) });
 const PIC = /\.(jpe?g|png|bmp)$/i;
 
 async function doctor() {
@@ -45,7 +47,7 @@ async function doctor() {
     const t = readFileSync(cfg.cycler.gcodeFile, 'utf8'), c = checkSwapGcode(t);
     must(sha256(t) === cfg.cycler.gcodeSha256, 'swap file is not the approved one'); must(c.ok, c.errors[0]);
   });
-  await step('Home Assistant', async () => { must(cfg.mqtt.host, 'address not set'); (await new HomeAssistant(cfg.mqtt).connect()).end(); });
+  await step('Home Assistant', async () => { const ha = openHa(cfg, {}); must(ha, 'address not set'); await ha.test(); });
   console.log(`mode  ${cfg.mode}`);
   for (const p of liveProblems(cfg, { visionReady: plate.ready })) console.log(`blocks live printing: ${p}`);
   return bad ? 1 : 0;
@@ -68,12 +70,19 @@ async function plateCommand() {
     for (const x of r.report) console.log(`${x.label.padEnd(9)} read as ${x.verdict.padEnd(9)} ${x.name}  ${x.why}`);
     console.log(r.ok ? 'Plate check is proven.' : `Not proven: ${r.problems.join('; ')}`);
     return r.ok ? 0 : 1;
+  } else if (sub === 'snap') {
+    if (!cfg.camera.url || !rest[0]) throw new Error(rest[0] ? 'the plate camera is not set up' : 'usage: plate snap <folder> [count]');
+    mkdirSync(rest[0], { recursive: true, mode: 0o700 });
+    const n = Math.min(20, Math.max(1, Number(rest[1]) || 1)), at = Date.now().toString(36);
+    for (let i = 1; i <= n; i++) await snap(cfg.camera.url, join(rest[0], `plate-${at}-${i}.jpg`));
+    console.log(`${n} pictures saved in ${rest[0]}`);
   } else if (sub === 'check') console.log(JSON.stringify(await plate.check()));
-  else throw new Error('usage: plate reference|prove|check');
+  else throw new Error('usage: plate snap|reference|prove|check');
   return 0;
 }
 
 async function main() {
+  if (cmd === 'swapfrom') { try { process.stdout.write(extractSwap(readFileSync(sub, 'utf8'))); return 0; } catch (e) { console.log(e.message); return 1; } }
   if (cmd === 'swapfile') { const t = readFileSync(sub, 'utf8'), c = checkSwapGcode(t); console.log(c.ok ? `ok ${sha256(t)}` : c.errors.join('\n')); return c.ok ? 0 : 1; }
   if (!['tick', 'doctor', 'plate', 'plates', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
   const release = acquireLock(join(cfg.stateDir, 'lock'));

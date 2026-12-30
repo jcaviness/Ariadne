@@ -63,6 +63,19 @@ export function checkSwapGcode(text) {
   return { ok: !errors.length, errors, moves };
 }
 
+// The maker's self-test repeats one plate swap between ";swap start N" and ";swap end". The first one also homes and probes, so
+// take the shortest, and only when every block of that length is the same moves. Comments go; positions are made absolute.
+export function extractSwap(text) {
+  const blocks = [...text.matchAll(/^;\s*swap start \d+\s*$([\s\S]*?)^;\s*swap end\s*$/gim)]
+    .map((m) => m[1].split(/\r?\n/).map((l) => l.replace(/;.*/, '').replace(/\\n?\s*$/, '').trim()).filter(Boolean));
+  if (blocks.length < 2) throw new Error('no repeated plate swap found in this file');
+  const n = Math.min(...blocks.map((b) => b.length)), same = blocks.filter((b) => b.length === n).map((b) => b.join('\n'));
+  if (same.length < 2 || new Set(same).size !== 1) throw new Error('the plate swaps in this file differ from each other');
+  const out = `G90\n${same[0]}\nM400\n`, v = checkSwapGcode(out);
+  if (!v.ok) throw new Error(`the plate swap is not safe: ${v.errors[0]}`);
+  return out;
+}
+
 export const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
 // Wrap plain G-code the way the printer expects a sliced project.

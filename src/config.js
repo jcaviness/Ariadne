@@ -50,6 +50,7 @@ export function loadConfig(env = process.env) {
       host: env.ARIADNE_HA_MQTT_HOST || '', port: num(env.ARIADNE_HA_MQTT_PORT, 1883),
       username: env.ARIADNE_HA_MQTT_USER || '', password: env.ARIADNE_HA_MQTT_PASSWORD || '',
     },
+    ha: { url: (env.ARIADNE_HA_URL || '').replace(/\/+$/, ''), token: env.ARIADNE_HA_TOKEN || '' },
   };
   return cfg;
 }

@@ -44,17 +44,23 @@ deploy/setup.sh connect home
 deploy/setup.sh connect drive
 ```
 
+An older Ariadne on the same machine can hand over what it already has saved. This fills only empty settings and shows names, never values:
+
+```sh
+deploy/setup.sh adopt < /path/to/older/ariadne.env
+```
+
 `deploy/setup.sh remove` takes the timer out again.
 
 `ariadne doctor` says what works and what is missing. It sends nothing that heats or moves the printer.
 
 ### Home Assistant
 
-The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
+The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. Without a broker login, `ARIADNE_HA_URL` and `ARIADNE_HA_TOKEN` do the same through Home Assistant's web address, except that the plate count is then set with `ariadne plates`. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
 
 ### Teach it the plate
 
-1. Take at least 3 pictures of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the picture, 0 to 1.
+1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the picture, 0 to 1.
 2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament and the smallest part you print).
 3. `ariadne plate prove check`. One part mistaken for a clear plate fails it, and live printing stays off until it passes.
 
@@ -62,7 +68,7 @@ Pictures from the printer's own camera, with names starting `printer`, can be ad
 
 ### Turn on the plate changer
 
-Save the maker's swap G-code on the server, run `ariadne swapfile <file>`, and put the fingerprint it prints in the env file. Watch the first swap in person. Then set `ariadne plates <number>`.
+Chitu's free self-test for the A1 mini repeats the swap moves. Save its G-code on the server and run `deploy/setup.sh swap <file>`: it takes the moves out, refuses anything that heats, homes or leaves the printer's range, and saves the fingerprint. Watch the first swap in person. Then set `ARIADNE_CYCLER_ENABLED=true` and `ariadne plates <number>`.
 
 ## Not built
 

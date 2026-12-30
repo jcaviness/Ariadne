@@ -7,7 +7,7 @@ import { printerReady } from './gate.js';
 import { checkSwapGcode, packGcode, sha256 } from './gcode3mf.js';
 import { liveProblems } from './config.js';
 
-const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, cycledFor: null, occupiedAt: null, alert: '', tries: 0 };
+const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, cycledFor: null, occupiedAt: null, alert: '', tries: 0, pressed: {} };
 // The words the Family Board card already understands.
 const BOARD_STATUS = { PREPARE: 'preparing', SLICING: 'preparing', PAUSE: 'paused' };
 const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
@@ -16,7 +16,8 @@ export class Pipeline {
   constructor(cfg, { store, printer, plate, ha = null, prepareJob = prepare, now = Date.now }) {
     Object.assign(this, { cfg, store, printer, plate, ha, prepareJob, now });
     this.path = join(cfg.stateDir, 'state.json');
-    this.state = { ...EMPTY, ...readJson(this.path, {}) };
+    this.state = { ...structuredClone(EMPTY), ...readJson(this.path, {}) };
+    if (typeof ha === 'function') this.ha = ha(this.state.pressed);
     this.messages = [];
   }
 
