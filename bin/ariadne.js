@@ -5,7 +5,7 @@ import { acquireLock, run, log } from '../src/util.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { loadEnv } from '../src/envfile.js';
 import { Pipeline } from '../src/pipeline.js';
-import { PlateCheck, decode, snap } from '../src/vision.js';
+import { PlateCheck, decode, frameFor, snap } from '../src/vision.js';
 import { Printer } from '../src/printer.js';
 import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
@@ -14,7 +14,7 @@ import { checkSwapGcode, extractSwap, sha256 } from '../src/gcode3mf.js';
 
 const HELP = `ariadne tick                       one pass (the timer runs this)
 ariadne doctor                     what works and what is still missing; sends nothing that moves or heats
-ariadne plate snap <folder> [count]  save pictures from the plate camera in a folder on this machine
+ariadne plate snap <folder> [count] [seconds]  save pictures from the plate camera in a folder on this machine, that far apart
 ariadne plate reference <view> <picture...> [--corners x,y x,y x,y x,y]
 ariadne plate prove <folder>       folder has clear/ and occupied/, file names start with the view name
 ariadne plate check                look at the plate now
@@ -59,22 +59,27 @@ async function plateCommand() {
     const corners = cut < 0 ? undefined : rest.slice(cut + 1).map((c) => c.split(',').map(Number));
     if (corners && (corners.length !== 4 || corners.flat().some((v) => !(v >= 0 && v <= 1)))) throw new Error('give four corners as x,y between 0 and 1');
     if (!files.length || !['plate', 'printer'].includes(rest[0])) throw new Error('usage: plate reference <plate|printer> <picture...>');
-    for (const f of files) plate.addReference(rest[0], await decode(f), corners);
+    const known = plate.setup.views[rest[0]], at = corners ? frameFor(corners, known?.box) : { box: known?.box };
+    for (const f of files) plate.addReference(rest[0], await decode(f, { box: at.box }), at.plate, at.box);
     console.log(`${files.length} reference pictures added. Run "plate prove" next.`);
   } else if (sub === 'prove') {
     const samples = [];
     for (const label of ['clear', 'occupied']) for (const f of readdirSync(join(rest[0], label)).filter((x) => PIC.test(x))) {
-      samples.push({ name: f, label, view: f.startsWith('printer') ? 'printer' : 'plate', img: await decode(join(rest[0], label, f)) });
+      const view = f.startsWith('printer') ? 'printer' : 'plate';
+      samples.push({ name: f, label, view, img: await decode(join(rest[0], label, f), { box: plate.setup.views[view]?.box }) });
     }
     const r = plate.prove(samples);
     for (const x of r.report) console.log(`${x.label.padEnd(9)} read as ${x.verdict.padEnd(9)} ${x.name}  ${x.why}`);
     console.log(r.ok ? 'Plate check is proven.' : `Not proven: ${r.problems.join('; ')}`);
     return r.ok ? 0 : 1;
   } else if (sub === 'snap') {
-    if (!cfg.camera.url || !rest[0]) throw new Error(rest[0] ? 'the plate camera is not set up' : 'usage: plate snap <folder> [count]');
+    if (!cfg.camera.url || !rest[0]) throw new Error(rest[0] ? 'the plate camera is not set up' : 'usage: plate snap <folder> [count] [seconds]');
     mkdirSync(rest[0], { recursive: true, mode: 0o700 });
-    const n = Math.min(20, Math.max(1, Number(rest[1]) || 1)), at = Date.now().toString(36);
-    for (let i = 1; i <= n; i++) await snap(cfg.camera.url, join(rest[0], `plate-${at}-${i}.jpg`));
+    const n = Math.min(60, Math.max(1, Number(rest[1]) || 1)), gap = Math.min(600, Math.max(0, Number(rest[2]) || 0)), at = Date.now().toString(36);
+    for (let i = 1; i <= n; i++) {
+      if (i > 1 && gap) await new Promise((r) => setTimeout(r, gap * 1000));
+      await snap(cfg.camera.url, join(rest[0], `plate-${at}-${String(i).padStart(2, '0')}.jpg`));
+    }
     console.log(`${n} pictures saved in ${rest[0]}`);
   } else if (sub === 'check') console.log(JSON.stringify(await plate.check()));
   else throw new Error('usage: plate snap|reference|prove|check');

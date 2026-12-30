@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PlateCheck, judge, combine } from '../src/vision.js';
+import { PlateCheck, judge, combine, frameFor } from '../src/vision.js';
 import { config, scene, PLATE } from './helpers.js';
 
 const view = { plate: PLATE }, refs = [scene({ seed: 2 }), scene({ seed: 3, light: 0.75 })];
@@ -61,4 +61,19 @@ test('second view covers an offline first view, but a disagreement is unknown', 
   assert.equal((await p.check()).verdict, 'unknown');
   tapo = () => { throw new Error('off'); };
   assert.equal((await p.check()).verdict, 'occupied');
+});
+
+test('the check zooms in on a plate that is small in the picture', () => {
+  const corners = [[0.39, 0.63], [0.49, 0.59], [0.55, 0.69], [0.44, 0.73]], { box, plate } = frameFor(corners);
+  assert.ok(box[2] < 0.35, `box ${box}`);
+  plate.forEach(([x, y], i) => { assert.ok(Math.abs(box[0] + x * box[2] - corners[i][0]) < 1e-9); assert.ok(Math.abs(box[1] + y * box[2] - corners[i][1]) < 1e-9); });
+  const edge = frameFor([[0, 0], [0.1, 0], [0.1, 0.1], [0, 0.1]]).box; assert.deepEqual(edge.slice(0, 2), [0, 0]);
+  assert.deepEqual(frameFor(corners, box).box, box);
+  assert.throws(() => frameFor([[0, 0], [0.1, 0], [0.1, 0.1], [0, 0.1]], box), /outside/);
+});
+test('each empty picture can carry its own corners, for a bed that slides', () => {
+  const lower = PLATE.map(([x, y]) => [x, y + 0.02]), seen = [], c = new PlateCheck(config(), { grab: async (n, box) => (seen.push(box), scene({ seed: 9 })) });
+  c.addReference('plate', scene({ seed: 2 }), lower, [0.1, 0.1, 0.5]); c.addReference('plate', scene({ seed: 3 }), PLATE);
+  assert.deepEqual(c.setup.views.plate.plates, [lower, PLATE]); assert.deepEqual(c.setup.views.plate.box, [0.1, 0.1, 0.5]);
+  assert.throws(() => new PlateCheck(config(), { grab: async () => scene() }).addReference('plate', scene()), /corners/);
 });

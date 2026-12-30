@@ -7,12 +7,26 @@ import { certCheck } from './printer.js';
 // Plate check without any outside service. Each frame is compared with pictures of this same plate when it was empty.
 // "clear" needs a close match. Anything the check cannot place is "unknown", and unknown never prints and never swaps.
 export const W = 320, H = 180, PX = W * H * 3;
-export const LIMITS = { pose: 0.8, diff: 22, clear: 0.0015, occupied: 0.006, minMean: 25, maxMean: 235, minSpread: 8 };
+export const LIMITS = { pose: 0.8, front: 0.6, diff: 14, clear: 0.0015, occupied: 0.006, minMean: 25, maxMean: 235, minSpread: 8 };
 
-export async function decode(input, { timeoutMs = 20000 } = {}) {
+// The part of the picture the check looks at: the plate and a margin round it, in the picture's own shape. A plate that is small in the
+// picture is then read at the camera's full detail. Takes corners as fractions of the whole picture; an existing box is kept.
+export function frameFor(corners, box) {
+  if (!box) {
+    const xs = corners.map((c) => c[0]), ys = corners.map((c) => c[1]), [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    const size = Math.min(1, 2 * Math.max(x1 - x0, y1 - y0)), at = (mid) => +Math.min(1 - size, Math.max(0, mid - size / 2)).toFixed(4);
+    box = [at((x0 + x1) / 2), at((y0 + y1) / 2), +size.toFixed(4)];
+  }
+  const plate = corners.map(([x, y]) => [(x - box[0]) / box[2], (y - box[1]) / box[2]]);
+  if (plate.flat().some((v) => !(v >= 0 && v <= 1))) throw new Error('the plate is outside the part of the picture this check looks at');
+  return { box, plate };
+}
+const cropFilter = (box) => (box && box[2] < 1 ? `crop=iw*${box[2]}:ih*${box[2]}:iw*${box[0]}:ih*${box[1]},` : '');
+
+export async function decode(input, { timeoutMs = 20000, box } = {}) {
   const isUrl = typeof input === 'string' && /^rtsps?:/.test(input);
   const args = ['-nostdin', '-v', 'error', ...(isUrl ? ['-rtsp_transport', 'tcp'] : []), '-i', typeof input === 'string' ? input : 'pipe:0',
-    '-frames:v', '1', '-vf', `scale=${W}:${H}:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'];
+    '-frames:v', '1', '-vf', `${cropFilter(box)}scale=${W}:${H}:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'];
   const r = await run('ffmpeg', typeof input === 'string' ? args : args.filter((a) => a !== '-nostdin'), { timeoutMs, input: typeof input === 'string' ? undefined : input });
   // ffmpeg's own message can repeat the camera address with its password, so it is never passed on.
   if (r.code !== 0 || r.stdout.length !== PX) throw new Error('no picture from the camera');
@@ -53,9 +67,9 @@ export function printerFrame(cfg, { port = 6000, timeoutMs = 15000 } = {}) {
 }
 
 const cache = new WeakMap();
-function regions(view) {
-  if (cache.has(view)) return cache.get(view);
-  const poly = view.plate.map(([x, y]) => [x * W, y * H]);
+function regions(corners) {
+  if (cache.has(corners)) return cache.get(corners);
+  const poly = corners.map(([x, y]) => [x * W, y * H]);
   const inside = (x, y) => {
     let c = false;
     for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
@@ -64,14 +78,18 @@ function regions(view) {
     }
     return c;
   };
-  const plate = [], around = [];
+  const plate = [], around = [], front = [];
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
     if (inside(x + 0.5, y + 0.5)) plate.push(y * W + x);
-    else if (!inside(x + 4.5, y + 0.5) && !inside(x - 3.5, y + 0.5) && !inside(x + 0.5, y + 4.5) && !inside(x + 0.5, y - 3.5)) around.push(y * W + x);
+    else if (!inside(x + 4.5, y + 0.5) && !inside(x - 3.5, y + 0.5) && !inside(x + 0.5, y + 4.5) && !inside(x + 0.5, y - 3.5)) {
+      around.push(y * W + x);
+      // The strip just in front of the plate moves with the bed, and a tall part never hides it.
+      if (inside(x + 0.5, y - 8.5) || inside(x + 0.5, y - 13.5)) front.push(y * W + x);
+    }
   }
   if (plate.length < 600) throw new Error('the plate area is too small in this camera view');
-  const r = { plate, around };
-  cache.set(view, r);
+  const r = { plate, around, front };
+  cache.set(corners, r);
   return r;
 }
 
@@ -132,16 +150,17 @@ function largestPatch(a, b, px) {
 }
 
 // One frame, one camera. lastPrint is the picture taken when the last print finished: if the plate still looks like that, it is not clear.
+// The bed slides, so each reference picture may carry its own corners (view.plates); view.plate is the default.
 export function judge(frame, view, refs, lastPrint = null) {
-  const { plate, around } = regions(view), f = blur(frame);
-  const light = stats(f, plate);
+  const f = blur(frame), at = refs.map((r, i) => ({ r: blur(r), ...regions(view.plates?.[i] || view.plate) }));
+  const light = stats(f, at[0].plate);
   if (light.mean < LIMITS.minMean || light.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
-  if (stats(f, around).sd < LIMITS.minSpread) return { verdict: 'unknown', why: 'picture has no detail' };
-  const posed = refs.map((r) => ({ r, pose: correlation(f, blur(r), around) })).filter((x) => x.pose >= LIMITS.pose);
+  if (stats(f, at[0].around).sd < LIMITS.minSpread) return { verdict: 'unknown', why: 'picture has no detail' };
+  const posed = at.map((x) => ({ ...x, pose: correlation(f, x.r, x.around), bed: stats(x.r, x.front).sd < LIMITS.minSpread ? 1 : correlation(f, x.r, x.front) }))
+    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => ({ ...x, patch: largestPatch(f, x.r, x.plate) }));
   if (!posed.length) return { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' };
-  const patch = Math.min(...posed.map((x) => largestPatch(f, blur(x.r), plate)));
-  const pose = Math.max(...posed.map((x) => x.pose));
-  const out = { patch: +patch.toFixed(4), pose: +pose.toFixed(3) };
+  const best = posed.reduce((a, b) => (b.patch < a.patch ? b : a)), { patch, plate, around } = best;
+  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3) };
   if (patch >= LIMITS.occupied) return { verdict: 'occupied', why: 'something is on the plate', ...out };
   if (patch > LIMITS.clear) return { verdict: 'unknown', why: 'there may be something small on the plate', ...out };
   if (lastPrint && correlation(f, blur(lastPrint), around) >= LIMITS.pose && largestPatch(f, blur(lastPrint), plate) <= LIMITS.clear) {
@@ -162,7 +181,7 @@ export class PlateCheck {
   constructor(cfg, { grab } = {}) {
     this.cfg = cfg;
     this.dir = join(cfg.stateDir, 'vision');
-    this.grab = grab || ((name) => (name === 'printer' ? printerFrame(cfg.printer).then(decode) : decode(cfg.camera.url)));
+    this.grab = grab || ((name, box) => (name === 'printer' ? printerFrame(cfg.printer).then((jpg) => decode(jpg, { box })) : decode(cfg.camera.url, { box })));
     this.setup = readJson(join(this.dir, 'setup.json'), { views: {}, proven: false });
   }
 
@@ -172,13 +191,15 @@ export class PlateCheck {
   // The plate camera must be set up and proven. The printer's own camera joins only once it is set up too.
   get ready() { return !!this.setup.proven && !!this.setup.views.plate?.refs.length; }
 
-  addReference(viewName, img, plate) {
-    const v = (this.setup.views[viewName] ||= { plate, refs: [] });
-    if (plate) v.plate = plate;
-    if (!v.plate) throw new Error('mark the four plate corners first');
-    regions(v);
+  // img is already cut to the view's box. plate: the corners inside that box, given again when the bed stands somewhere else.
+  addReference(viewName, img, plate, box) {
+    const v = this.setup.views[viewName] || { box, plate, plates: [], refs: [] };
+    plate ||= v.plate;
+    if (!plate) throw new Error('mark the four plate corners first');
+    regions(plate);
+    this.setup.views[viewName] = v;
     const file = `${viewName}-clear-${v.refs.length + 1}.rgb`;
-    this.store(file, img); v.refs.push(file);
+    this.store(file, img); v.refs.push(file); v.plates.push(plate);
     this.setup.proven = false; this.save();
   }
 
@@ -212,7 +233,7 @@ export class PlateCheck {
       try {
         for (let i = 0; i < this.cfg.camera.samples; i++) {
           if (i) await new Promise((r) => setTimeout(r, this.cfg.camera.gapMs));
-          seen.push({ view, ...this.judge(view, await this.grab(view), last) });
+          seen.push({ view, ...this.judge(view, await this.grab(view, this.setup.views[view].box), last) });
         }
       } catch (e) { offline = { view, verdict: 'unknown', why: e.message }; continue; }
       verdicts.push(combine(seen));
@@ -234,7 +255,7 @@ export class PlateCheck {
 
   async rememberFinishedPrint() {
     for (const view of Object.keys(this.setup.views)) {
-      try { this.store(`${view}-last-print.rgb`, await this.grab(view)); } catch { /* the plain check still applies */ }
+      try { this.store(`${view}-last-print.rgb`, await this.grab(view, this.setup.views[view].box)); } catch { /* the plain check still applies */ }
     }
   }
 }

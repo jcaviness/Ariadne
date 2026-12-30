@@ -66,8 +66,8 @@ The printer, plate and picture entities create themselves over MQTT on the first
 
 ### Teach it the plate
 
-1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the picture, 0 to 1.
-2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament and the smallest part you print).
+1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the whole picture, 0 to 1. The check then zooms in on the plate. The bed slides, so take empty pictures wherever it comes to rest (after power-on, a print and a swap) and give each its own corners; anywhere else reads as unknown and nothing prints.
+2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament, one close to the plate's own color, and the smallest part you print). `ariadne plate snap check/occupied 12 15` takes one every 15 seconds while you move parts around.
 3. `ariadne plate prove check`. One part mistaken for a clear plate fails it, and live printing stays off until it passes.
 
 Pictures from the printer's own camera, with names starting `printer`, can be added the same way as a second view.

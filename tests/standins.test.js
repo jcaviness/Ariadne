@@ -138,6 +138,7 @@ test('picture decoding, and no camera address in the error', opt, async () => {
   const f = join(dir, 'p.jpg'); execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360', '-frames:v', '1', f]);
   assert.equal((await decode(f)).length, 320 * 180 * 3);
   assert.equal((await decode(readFileSync(f))).length, 320 * 180 * 3);
+  const zoom = await decode(f, { box: [0.5, 0.5, 0.25] }); assert.equal(zoom.length, 320 * 180 * 3); assert.notDeepEqual(zoom, await decode(f));
   await assert.rejects(decode('rtsp://user:hunter2@127.0.0.1:9/x', { timeoutMs: 8000 }), (e) => !/hunter2/.test(e.message));
 });
 
