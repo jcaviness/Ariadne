@@ -122,7 +122,7 @@ test('the whole command in dry run: job in, sliced file out, nothing sent', asyn
   const s = JSON.parse(cli('status')); assert.equal(s.mode, 'dry_run'); assert.ok(!/print|sent/i.test(s.jobs[JOB.job_id]) || /would|dry/i.test(JSON.stringify(s)), JSON.stringify(s));
 });
 test('a command typed by hand waits for a pass in progress; a second pass leaves', async () => {
-  const d = tmp(), env = { PATH: process.env.PATH, HOME: d, ARIADNE_STATE_DIR: join(d, 'state') };
+  const d = tmp(), env = { PATH: process.env.PATH, HOME: d, ARIADNE_STATE_DIR: join(d, 'state'), ARIADNE_STORAGE: 'local', ARIADNE_LOCAL_DIR: join(d, 'box') };
   const cli = (a) => new Promise((ok) => execFile(process.execPath, ['bin/ariadne.js', a], { env }, (e, out) => ok(out)));
   const release = acquireLock(join(d, 'state', 'lock'));
   assert.match(await cli('tick'), /already_running/);
