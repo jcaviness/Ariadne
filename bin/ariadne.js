@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readdirSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { acquireLock, run, log } from '../src/util.js';
 import { loadConfig, liveProblems } from '../src/config.js';
@@ -12,6 +13,9 @@ import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
 import { buildSettings } from '../src/slicer.js';
 import { checkSwapGcode, extractSwap, sha256 } from '../src/gcode3mf.js';
+
+// deploy/setup.sh unpacks ffmpeg and OpenSCAD here when the machine has none; typed commands should find them too.
+process.env.PATH += `:${join(homedir(), '.local/opt/ariadne-tools/bin')}`;
 
 const HELP = `ariadne tick                       one pass (the timer runs this)
 ariadne doctor                     what works and what is still missing; sends nothing that moves or heats

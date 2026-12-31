@@ -231,7 +231,7 @@ watch() { # in its own folder; a second run only adds what is missing
   local d=$HOME/.local/opt/ariadne-watch; mkdir -p "$d"
   cp "$SRC/deploy/watch/package.json" "$SRC/deploy/watch/package-lock.json" "$d/"
   (cd "$d" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error) # each package is checked against the lock file
-  if ! echo "$WATCH_SHA256  $d/model.onnx" | sha256sum -c --quiet 2>/dev/null; then
+  if ! { [ -f "$d/model.onnx" ] && echo "$WATCH_SHA256  $d/model.onnx" | sha256sum -c --quiet; }; then
     curl -fsSL --retry 3 -o "$d/model.new" "$WATCH_MODEL"
     echo "$WATCH_SHA256  $d/model.new" | sha256sum -c --quiet || die "the detector download is not the expected file; it was not used ($d/model.new)"
     mv "$d/model.new" "$d/model.onnx"
