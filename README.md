@@ -4,6 +4,8 @@ Prints jobs on a Bambu Lab A1 mini by itself. A job lands in a Drive folder, get
 
 No cloud printing, no outside AI and no npm packages. It needs Node 20+, `ffmpeg`, `openscad`, `rclone` and OrcaSlicer.
 
+How to send a part, and how to work on the code, is in `AGENTS.md`.
+
 ## What happens on each pass
 
 A systemd timer runs `ariadne tick` every two minutes.
@@ -68,7 +70,7 @@ The printer, plate and picture entities create themselves over MQTT on the first
 
 ### Teach it the plate
 
-1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the whole picture, 0 to 1. The check then zooms in on the plate. The bed slides, so take empty pictures wherever it comes to rest (after power-on, a print and a swap) and give each its own corners; anywhere else reads as unknown and nothing prints.
+1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the whole picture, 0 to 1. The check then zooms in on the plate. The bed slides, so take empty pictures wherever it comes to rest (after power-on, a print and a swap) and give each its own corners. The light matters too: when an empty plate reads as occupied, add empty pictures in that light. Anywhere else reads as unknown and nothing prints.
 2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament, one close to the plate's own color, and the smallest part you print). `ariadne plate snap check/occupied 12 15` takes one every 15 seconds while you move parts around.
 3. Take the plate off the bed and put 3 or more pictures of that in `check/missing`, in day and night light.
 4. `ariadne plate prove check`. One part or bare bed mistaken for a clear plate fails it, and live printing stays off until it passes.

@@ -39,6 +39,8 @@ test('job files are checked', () => {
   assert.equal(parseJob(JSON.stringify(JOB)).ok, true);
   for (const bad of [{ job_id: '../x' }, { source_file: '../a.stl' }, { source_file: 'a.exe' }, { mode: 'now' }, { filament: {} }, { ams_lite: { target_slot: 9 } }, { layer_height_mm: 2 }, { infill_pct: 200 }]) assert.equal(parseJob(JSON.stringify({ ...JOB, ...bad })).ok, false, JSON.stringify(bad));
   assert.equal(parseJob('{').ok, false); assert.equal(parseJob('null').ok, false);
+  const guide = readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8').match(/```json\n([\s\S]*?)```/)[1];
+  assert.deepEqual(parseJob(guide).errors, undefined, 'the job file shown in AGENTS.md must be one Ariadne accepts');
 });
 
 test('zip files round-trip and a cut file is refused', () => {
