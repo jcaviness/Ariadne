@@ -6,14 +6,13 @@ Each line has an issue with what is known, what is left and when it is done. Tak
 
 ## Now: before it may print by itself
 
-1. The check for failed prints has to see real loose strands through this camera: #11
-2. Teach the plate check where a swap leaves the bed: #17
-3. Watch one good print with the swap at its end: #13
-4. Watch a failed print being dumped: #14
-5. Teach the empty corner and try finding a lost position: #15
-6. Find out whether Stop halts moves that are sent directly: #16
+1. Teach the camera where a swap leaves the bed (#17), and what the front looks like with and without a stuck plate (#24). The pictures are there; no print is needed
+2. Watch one good print with the warm swap at its end: #13
+3. See the check for failed prints catch real loose strands while they happen (#11), and that print being dumped (#14)
+4. Teach the empty corner and try finding a lost position: #15
+5. Find out whether Stop halts moves that are sent directly: #16
 
-Live printing stays off until 1 to 4 are done.
+Live printing stays off until 1 to 3 are done.
 
 ## Next: the owner out of the loop
 
@@ -29,10 +28,11 @@ Live printing stays off until 1 to 4 are done.
 
 ## Built
 
-Checking and slicing jobs, the check for parts on too small a foot, the plate check with its proof, the printer's light, filament and slots in `STATUS.txt`, watching a print and pausing it, the swap at the end of each print, dumping failed prints, finding a lost position, Home Assistant status and phone alerts. Issues #2 to #9 are about the first version, which pull request #10 replaces; close them once it is merged.
+Checking and slicing jobs, the check for parts on too small a foot, the plate check with its proof, the printer's light, filament and slots in `STATUS.txt`, watching a print in close-ups without a gap and pausing it, the swap at the end of each print while the plate is warm, looking whether the old plate is gone and pushing it off once, dumping failed prints, finding a lost position, Home Assistant status and phone alerts. Issues #2 to #9 are about the first version, which pull request #10 replaces; close them once it is merged.
 
 ## Not wanted
 
 - A pause button on the board, or any other step for the owner before a print.
 - Outside AI, paid services or accounts for watching prints.
 - Clearing the bed by hand as the normal way.
+- Waiting for the bed to cool before a swap.

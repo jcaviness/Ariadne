@@ -194,7 +194,11 @@ export const cameraOf = (view) => view.split('-')[0];
 const atPlace = (results) => { const near = results.filter((r) => !r.away); return near.length ? near.reduce((a, b) => ((b.patch ?? 1) < (a.patch ?? 1) ? b : a)) : results[0]; };
 
 // Raised when the proof asks for more than it did, so an older proof no longer counts.
-const PROOF = 2, CORNER = 'corner';
+const PROOF = 2;
+// Two spots that are no view of the plate. "corner": where the nozzle may touch down to find a lost position, with the head above it.
+// "front": the front of the printer, where an old plate has to be gone after a swap.
+const CORNER = 'corner', FRONT = 'front';
+export const SPOTS = [CORNER, FRONT];
 
 export class PlateCheck {
   constructor(cfg, { grab } = {}) {
@@ -220,19 +224,19 @@ export class PlateCheck {
     this.setup.views[viewName] = v;
     const file = `${viewName}-clear-${v.refs.length + 1}.rgb`;
     this.store(file, img); v.refs.push(file); v.plates.push(plate);
-    if (viewName !== CORNER) this.setup.proven = false;
+    if (viewName === FRONT) this.setup.frontProven = false; else if (viewName !== CORNER) this.setup.proven = false;
     this.save();
   }
 
-  // "corner" is no view of the plate: it is the spot where the nozzle may touch down to find a lost position, with the head above it.
-  get plates() { return Object.keys(this.setup.views).filter((v) => v !== CORNER); }
+  get plates() { return Object.keys(this.setup.views).filter((v) => !SPOTS.includes(v)); }
   get corner() { return (this.setup.views[CORNER]?.refs.length || 0) >= 3; }
+  get front() { return (this.setup.views[FRONT]?.refs.length || 0) >= 3 && this.setup.frontProven === true; }
   places(camera) { return this.plates.filter((v) => cameraOf(v) === camera); }
   get cameras() { return [...new Set(this.plates.map(cameraOf))]; }
 
   // Where new empty pictures belong, from the plate's corners in the whole picture: a known place with room around them, or a new one.
   placeFor(camera, corners) {
-    if (camera === CORNER) { const box = this.setup.views[CORNER]?.box; return { view: CORNER, box, ...(corners && frameFor(corners, box)) }; }
+    if (SPOTS.includes(camera)) { const box = this.setup.views[camera]?.box; return { view: camera, box, ...(corners && frameFor(corners, box)) }; }
     const places = this.places(camera);
     if (!corners) return { view: camera, box: this.setup.views[camera]?.box };
     for (const view of places) {
@@ -251,7 +255,16 @@ export class PlateCheck {
   // cut for each of them (imgs); img alone means the first place.
   prove(samples) {
     const report = samples.map((s) => ({ name: s.name, view: s.view, label: s.label, ...atPlace(Object.entries(s.imgs || { [s.view]: s.img }).map(([v, img]) => this.judge(v, img))) }));
-    const problems = [];
+    const problems = [], front = report.filter((r) => r.view === FRONT);
+    if (front.length) {
+      const read = (label, as) => front.filter((r) => r.label === label && (!as || r.verdict === as)).length, wrong = [];
+      if (read('clear') < 3 || read('occupied') < 3) wrong.push('front: needs at least 3 clear and 3 not-clear pictures');
+      if (read('occupied', 'clear')) wrong.push('front: called a front with an old plate on it clear');
+      if (read('clear', 'clear') < read('clear')) wrong.push('front: did not call an empty front clear every time');
+      this.setup.frontProven = !wrong.length; this.save(); problems.push(...wrong);
+      if (front.length === report.length) return { ok: !problems.length, problems, report }; // says nothing about the plate
+    }
+    const others = problems.length;
     for (const view of this.cameras) {
       const mine = report.filter((r) => r.view === view), clear = mine.filter((r) => r.label === 'clear'), full = mine.filter((r) => r.label === 'occupied'), missing = mine.filter((r) => r.label === 'missing');
       if (clear.length < 5 || full.length < 10) problems.push(`${view}: needs at least 5 clear and 10 not-clear pictures`);
@@ -262,7 +275,8 @@ export class PlateCheck {
       if (clear.filter((r) => r.verdict === 'clear').length < clear.length * 0.8) problems.push(`${view}: too often unsure about an empty plate`);
     }
     if (!this.setup.views.plate) problems.push('plate camera is not set up');
-    this.setup.proven = problems.length ? false : PROOF; this.setup.provenAt = problems.length ? null : new Date().toISOString(); this.save();
+    const good = problems.length === others;
+    this.setup.proven = good ? PROOF : false; this.setup.provenAt = good ? new Date().toISOString() : null; this.save();
     return { ok: !problems.length, problems, report };
   }
 
@@ -286,13 +300,13 @@ export class PlateCheck {
     return verdicts.length ? combine(verdicts) : offline;
   }
 
-  // Every picture has to show the corner empty.
-  async lookAtCorner() {
+  // Every picture has to show the spot empty.
+  async lookAt(spot) {
     const seen = [];
     try {
       for (let i = 0; i < this.cfg.camera.samples; i++) {
         if (i) await new Promise((r) => setTimeout(r, this.cfg.camera.gapMs));
-        seen.push(this.judge(CORNER, await this.grab(CORNER, this.setup.views[CORNER].box)));
+        seen.push(this.judge(spot, await this.grab(spot, this.setup.views[spot].box)));
       }
     } catch (e) { return { verdict: 'unknown', why: e.message }; }
     return combine(seen);

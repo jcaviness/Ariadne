@@ -114,6 +114,21 @@ test('the corner where the position is found again: its own pictures, no part of
   const at = [[0.3, 0.35], [0.5, 0.35], [0.5, 0.6], [0.28, 0.6]]; let now = scene({ seed: 9 }); const seen = [], p = setUp((v) => { seen.push(v); return now; }); p.prove(samples());
   assert.equal(p.corner, false); const { view: name, plate, box } = p.placeFor('corner', at); for (const s of [2, 3, 4]) p.addReference(name, scene({ seed: s }), PLATE, undefined);
   assert.ok(plate && box); assert.equal(p.corner, true); assert.equal(p.ready, true, 'the proof of the plate check stands'); assert.deepEqual(p.cameras, ['plate']);
-  assert.equal((await p.lookAtCorner()).verdict, 'clear'); now = scene({ seed: 9, part: part() }); assert.equal((await p.lookAtCorner()).verdict, 'occupied'); now = scene({ light: 0.1 }); assert.equal((await p.lookAtCorner()).verdict, 'unknown');
+  assert.equal((await p.lookAt('corner')).verdict, 'clear'); now = scene({ seed: 9, part: part() }); assert.equal((await p.lookAt('corner')).verdict, 'occupied'); now = scene({ light: 0.1 }); assert.equal((await p.lookAt('corner')).verdict, 'unknown');
   seen.length = 0; now = scene({ seed: 9 }); await p.check(); await p.rememberLastPrint(); assert.ok(seen.length && seen.every((v) => v === 'plate'));
+});
+
+test('the front of the printer has its own pictures and its own proof', async () => {
+  let now = scene({ seed: 9 }); const p = setUp(() => now); p.prove(samples()); assert.equal(p.front, false);
+  for (const s of [2, 3, 4]) p.addReference('front', scene({ seed: s }), PLATE, undefined);
+  assert.equal(p.front, false, 'not before it is proven'); assert.equal(p.ready, true); assert.deepEqual(p.cameras, ['plate']);
+  const front = (n, label, o) => Array.from({ length: n }, (_, i) => ({ name: `front-${label}-${i}`, view: 'front', label, imgs: { front: scene({ seed: 20 + i, ...o }) } }));
+  const old = { part: part() }, good = [...front(3, 'clear'), ...front(3, 'occupied', old)];
+  assert.equal(p.prove(front(3, 'clear')).ok, false); assert.equal(p.front, false); assert.equal(p.ready, true, 'pictures of the front say nothing about the plate');
+  assert.equal(p.prove(good).ok, true); assert.equal(p.front, true); assert.equal(p.ready, true);
+  assert.equal((await p.lookAt('front')).verdict, 'clear'); now = scene({ seed: 9, ...old }); assert.equal((await p.lookAt('front')).verdict, 'occupied');
+  assert.match(p.prove([...good, ...front(1, 'occupied')]).problems[0], /old plate on it clear/); assert.equal(p.front, false);
+  assert.equal(p.prove([...good, ...samples()]).ok, true); assert.equal(p.front && p.ready, true);
+  assert.equal(p.prove([...front(1, 'clear'), ...samples()]).ok, false); assert.equal(p.ready, true, 'a bad front leaves the plate proven'); assert.equal(p.front, false);
+  p.prove(good); p.addReference('front', scene({ seed: 5 })); assert.equal(p.front, false, 'new pictures ask for a new proof');
 });

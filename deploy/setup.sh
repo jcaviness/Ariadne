@@ -242,6 +242,7 @@ watch() { # in its own folder; a second run only adds what is missing
 
 remove() {
   systemctl --user disable --now ariadne-watcher.timer 2>/dev/null || true
+  systemctl --user stop ariadne-watcher.service 2>/dev/null || true # it can be keeping up with a print; the print itself goes on
   local f; for f in service timer; do [ ! -f "$UNITS/ariadne-watcher.$f" ] || unlink "$UNITS/ariadne-watcher.$f"; done
   systemctl --user daemon-reload 2>/dev/null || true
   say "done     the timer is gone. Kept: $ENVF, $JOBS, $ORCA_DIR and $TOOLS"

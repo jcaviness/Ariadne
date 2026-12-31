@@ -5,9 +5,16 @@ import { join } from 'node:path';
 // The detector is the trained model the Obico project gives away: https://github.com/TheSpaghettiDetective/obico-server
 // deploy/setup.sh watch fetches it. Nothing of it is in this repo.
 export const SIZE = 416;
+// Seen whole, the plate is too small in the picture for the detector to make out a strand. So it gets close-ups that overlap by half.
+// One close-up alone is not to be trusted: a few pixels of shift change its answer. A real mess shows in several of them, a logo in one or two,
+// so their finds are added up, and divided by SHARE to fit the levels below.
+const CLOSE = 0.423, COLS = 3, ROWS = 4, SHARE = 1.5;
+export const VIEW = Math.round(SIZE / CLOSE);
 const BOX_MIN = 0.08, OVERLAP = 0.45;
-// How sure the detector has to be, and for how long. The levels are the ones Obico settled on for this model.
-export const RULE = { smooth: 12, short: 310, long: 7200, low: 0.38, high: 0.78, rise: 3.8, pause: 1.75, settle: 20, drift: 0.1 };
+// How sure the detector has to be, and for how long. The levels are the ones Obico settled on for this model,
+// except high: with close-ups the level alone tells a mess from a good print. Waiting for it to stand out from the print's own average would
+// miss a mess that began early.
+export const RULE = { smooth: 12, short: 310, long: 7200, low: 0.38, high: 0.38, rise: 3.8, pause: 1.5, settle: 20, drift: 0.1 };
 
 export class Detector {
   constructor(dir) { this.dir = dir; }
@@ -18,14 +25,30 @@ export class Detector {
       this.session = await this.ort.InferenceSession.create(join(this.dir, 'model.onnx'), { intraOpNumThreads: 2 });
     } catch { throw new Error('the spaghetti detector is not installed properly; run deploy/setup.sh watch'); }
   }
-  // rgb: SIZE x SIZE, 3 bytes a pixel. Returns how sure it is in total: 0 is nothing loose, a real mess is well over 1.
+  // rgb: VIEW x VIEW, 3 bytes a pixel. Returns how sure it is over all close-ups: 0 is nothing loose, a real mess is around 1.
   async score(rgb) {
+    let sum = 0;
+    for (const t of closeups(rgb)) sum += await this.one(t);
+    return sum / SHARE;
+  }
+  async one(rgb) {
     await this.open();
     const n = SIZE * SIZE, x = new Float32Array(3 * n);
     for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) x[c * n + i] = rgb[i * 3 + c] / 255;
     const out = await this.session.run({ [this.session.inputNames[0]]: new this.ort.Tensor('float32', x, [1, 3, SIZE, SIZE]) });
     return total(out.boxes.data, out.confs.data);
   }
+}
+
+// The right edge is left out: the spools and tubes there look like strands.
+export function closeups(rgb) {
+  const across = (Math.round(VIEW * 0.846) - SIZE) / (COLS - 1), down = (VIEW - SIZE) / (ROWS - 1), out = [];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const x = Math.round(c * across), y = Math.round(r * down), t = Buffer.alloc(SIZE * SIZE * 3);
+    for (let i = 0; i < SIZE; i++) { const from = ((y + i) * VIEW + x) * 3; rgb.copy(t, i * SIZE * 3, from, from + SIZE * 3); }
+    out.push(t);
+  }
+  return out;
 }
 
 // Boxes that lie on top of each other are one find, counted at its surest.
@@ -42,8 +65,8 @@ export function total(boxes, confs) {
   return kept.reduce((s, f) => s + f.p, 0);
 }
 
-// The plate check's part of the picture, moved up: strands hang above the plate as often as they lie on it.
-export const watchBox = (box) => box && [box[0], +Math.max(0, box[1] - 0.15 * box[2]).toFixed(4), box[2]];
+// The plate check's part of the picture without its edges, moved up a little: strands hang above the plate as often as they lie on it.
+export const watchBox = (box) => box && [+(box[0] + 0.125 * box[2]).toFixed(4), +Math.max(0, box[1] - 0.047 * box[2]).toFixed(4), +(0.88 * box[2]).toFixed(4)];
 
 // Adds one look to what is known. m.usual and m.seen outlive a print: whatever this camera always sees never counts as a failure.
 // m.before keeps what was usual before this print, so a mess is never compared with itself. Returns 'fine', 'warn' or 'pause'.

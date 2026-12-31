@@ -8,7 +8,7 @@ How to get a part printed is in `PRINTING.md`, how to work on the code in `AGENT
 
 ## What happens on each pass
 
-A systemd timer runs `ariadne tick` every two minutes.
+A systemd timer starts `ariadne tick` every two minutes. While a print runs, that one start keeps going, pass after pass with a few seconds in between, until the print and its plate swap are over. Settings are read again for each pass, and a command typed by hand gets its turn between two passes.
 
 1. Follow the print or plate swap already under way, and watch a running print for about a minute and a half.
 2. Read new jobs from `Inbox`, check them, slice them, and save the result in `Sliced`.
@@ -27,9 +27,13 @@ The printer is checked again right before a start command goes out. It never swa
 
 ### How a plate is swapped
 
-**At the end of each print.** With the changer on and a spare plate loaded, the approved swap moves are added to the end of the print's own file. The print finishes, stands still for five minutes while the camera takes its last look, and then the same file swaps the plate. The motors are still on, so the printer knows its position. The bed is not waited for. This happens whether the print is good or failed, and also when the camera is down: the job then reads as not looked at, and the part is in the basket. A spare counts as used once the file has run to its end, and the camera checks the new plate before anything prints on it. One case stops the file before its swap: the plate looks empty, so the part may hang on the print head.
+**At the end of each print.** With the changer on and a spare plate loaded, the approved swap moves are added to the end of the print's own file. The print finishes, stands still for 80 seconds while the camera takes its last look, and then the same file swaps the plate. The motors are still on, so the printer knows its position. Nothing waits for the bed to cool: on a warm plate the part stays stuck while it drops, and the next print starts sooner. This happens whether the print is good or failed, and also when the camera is down: the job then reads as not looked at, and the part is in the basket. A spare counts as used once the file has run to its end. One case stops the file before its swap: the plate looks empty, so the part may hang on the print head.
 
-**By itself,** for a plate that no print took away, or after a paused print was stopped. The moves go to the idle printer directly, in short pieces with a look at the printer before each. (The printer accepts a file that holds only a swap and then never runs it.) The spare counts as used once the camera has seen the new plate.
+If the printer takes the file and is never seen running it within three minutes, nothing counts as printed, no spare as used, and everything stops with an alert. That happened here with files that held only a swap, and the printer then ignored later jobs too until it was switched off and on. If the print ends but the swap has not after ten minutes, an alert goes out and nothing else starts.
+
+**After every swap** the camera looks twice before anything else may start. First at the front of the printer: is the old plate really gone? If it is still there, the bed pushes slowly forward and back once, and the camera looks again. (The front check and this push follow one swap where the old plate stayed on the front ramp. The same move done by hand tipped it into the basket. Ariadne has not yet done it by itself.) Still there, or the camera cannot tell: it stops and sends an alert. Then at the bed: is the new plate there and clear?
+
+**By itself,** for a plate that no print took away, or after a paused print was stopped. The moves go to the idle printer directly, in short pieces with a look at the printer before each. (The printer accepts a file that holds only a swap and then never runs it.) The spare counts as used once the camera has seen that plates moved.
 
 **When the printer has lost its position,** about 20 minutes after a print or after a power cut. Its own homing would press the nozzle down onto the part. So it lifts the head, finds X and Y, goes to the back left corner, and touches down there, but only if the camera shows that corner empty. Then the swap follows. No heat is used. If the corner is not empty, cannot be seen or was never taught, or an axis is not found, it stops and says so. Once anything has moved, a fault is never tried again by itself.
 
@@ -43,7 +47,7 @@ A job whose filament is not loaded lets the others go first. A refused job, or o
 
 ### What it does about a failing print
 
-Live printing needs the detector; without it nothing prints. It is the trained model that the [Obico](https://github.com/TheSpaghettiDetective/obico-server) project gives away, run on this machine's processor: no account, no graphics card, no outside service. Every pass it looks at ten camera pictures and compares them with what this camera usually sees.
+Live printing needs the detector; without it nothing prints. It is the trained model that the [Obico](https://github.com/TheSpaghettiDetective/obico-server) project gives away, run on this machine's processor: no account, no graphics card, no outside service. Every pass it looks at ten camera pictures over a minute and a half, each cut into twelve close-ups that overlap, and compares them with what this camera usually sees. The next pass follows within seconds. In the last minutes of a print it takes one look at a time, so that it does not miss the end.
 
 | It sees | What Ariadne does |
 | --- | --- |
@@ -108,12 +112,13 @@ The printer, plate and picture entities create themselves over MQTT on the first
 3. Take the plate off the bed and put 3 or more pictures of that in `check/missing`, in day and night light.
 4. `ariadne plate prove check`. One part or bare bed mistaken for a clear plate fails it, and live printing stays off until it passes.
 5. With the plate changer on, teach the corner where a lost position is found again: 3 or more pictures of the print head standing over the empty back left corner, `ariadne plate reference corner a.jpg b.jpg c.jpg --corners ...`, with the four corners drawn around that part of the plate only. They need no new proof. Until they are there, a lost position stops a swap.
+6. With the plate changer on, teach the front of the printer, where an old plate can get stuck: 3 or more pictures of it empty, with the bed where a swap leaves it, `ariadne plate reference front a.jpg b.jpg c.jpg --corners ...`. Draw the four corners wide around the ramp and the edge that plates drop over. Then prove it: 3 or more other empty pictures as `check/clear/front-*.jpg` and 3 or more with an old plate stuck there as `check/occupied/front-*.jpg`, and `ariadne plate prove check`. Without this proof the plate changer stays off, and with it live printing.
 
 Pictures from the printer's own camera, with names starting `printer`, can be added the same way as a second view.
 
 ### Prove the detector on your own camera
 
-The detector works on other people's cameras. That says nothing about yours: on the first real failure here it saw nothing at all, because the plate was too small in the picture. So live printing stays off until it has told real loose strands from everything else through this camera.
+The detector works on other people's cameras. That says nothing about yours: on the first real failure here it saw nothing at all, because the plate was too small in the picture. Since then it looks at close-ups. The saved pictures of that failure now score 0.71 to 2.72, and a good print watched from start to end scored 0.45 at most. It has not yet caught a failure while it happened. So live printing stays off until it has told real loose strands from everything else through this camera.
 
 1. Put pictures of loose strands on this printer in `watch/strands` (5 or more). A real failed print is best; a handful of scrap filament on the plate will do.
 2. Put pictures with no loose strands in `watch/good` (10 or more): the empty plate, prints under way, and finished parts of all kinds.

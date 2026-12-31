@@ -8,9 +8,9 @@ import { addSwap, checkSwapGcode, sha256 } from './gcode3mf.js';
 import { liveProblems } from './config.js';
 import { decode } from './vision.js';
 import { watchProven } from './seen.js';
-import { Detector, SIZE, look, strands, forget, watchBox } from './watch.js';
+import { Detector, VIEW, look, strands, forget, watchBox } from './watch.js';
 import { statusText } from './status.js';
-import { FIND, swapSteps } from './moves.js';
+import { FIND, swapSteps, pushSteps } from './moves.js';
 
 const GUIDE = new URL('../PRINTING.md', import.meta.url);
 // A job that is refused, or asks for filament that is not there, is for its sender to put right. The phone hears of it only after this long.
@@ -26,6 +26,10 @@ const FAILS = 2;
 // The words the Family Board card already understands.
 const BOARD_STATUS = { PREPARE: 'preparing', SLICING: 'preparing', PAUSE: 'paused' };
 const PAUSED = 'Ariadne paused this print because the camera sees what looks like loose strands. Look at it, then resume or stop it on the printer.';
+// The printer has taken a file and then never run it, and it stayed deaf to new ones until it was switched off and on.
+const NEVER = 'the printer took the print but was never seen running it. Switching the printer off and on has cleared this before';
+// A print's own plate swap takes about two minutes.
+const SWAP_LATE = 10 * 60000;
 const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
 
 export class Pipeline {
@@ -61,7 +65,15 @@ export class Pipeline {
   }
   setPlates(n) { if (!Number.isInteger(n) || n < 0 || n > 10) throw new Error('plates must be 0 to 10'); this.state.plates = n; this.save(); }
 
-  // One pass. The timer calls this every two minutes; everything it needs to remember is on disk.
+  // While a print runs, passes follow each other closely, so the watch has no gap and the last look comes before the plate is swapped.
+  // Not while it is paused: then someone gets a moment to look.
+  more(status) {
+    const a = this.state.active;
+    if (a?.type !== 'print' || this.state.hold || !status || status.state === 'PAUSE') return false;
+    return !!a.stopping || this.now() - a.at < 3 * 60000 || (status.job === a.title && RUNNING.includes(status.state));
+  }
+
+  // One pass. The timer starts one every two minutes; everything it needs to remember is on disk.
   async tick() {
     this.raised = []; this.lit = undefined;
     if (this.ha) await this.commands();
@@ -132,14 +144,20 @@ export class Pipeline {
       return;
     }
     if (status.job !== a.title) {
-      if (this.now() - a.at > 3 * 60000) this.hold('the printer is not running the print it was sent');
+      if (this.now() - a.at > 3 * 60000) this.hold(a.seen ? 'the printer is not running the print it was sent' : NEVER);
       return;
     }
     if (RUNNING.includes(status.state)) {
+      a.seen = true;
+      if (status.progress >= 100) { a.over ||= this.now(); if (a.swap && this.now() - a.over > SWAP_LATE) this.alert(`Print ${a.jobId} has ended, but its plate swap has not. Nothing else starts until the printer says it is done.`); }
       const seen = this.state.watch.title === a.title && this.state.watch.paused;
       if (status.state === 'PAUSE') { if (!(seen && await this.giveUp(a))) this.alert(seen ? PAUSED : 'The printer is paused.'); }
       else if (status.state === 'RUNNING' && a.swap && status.progress >= 100) await this.rest(a, status);
-      else if (status.state === 'RUNNING') { if (seen) { a.kept = true; delete a.stopping; } await this.watch(a); }
+      else if (status.state === 'RUNNING') { if (seen) { a.kept = true; delete a.stopping; } await this.watch(a, status); }
+      return;
+    }
+    if (!a.seen && status.state !== 'FAILED') {
+      if (this.now() - a.at > 3 * 60000) this.hold(NEVER);
       return;
     }
     if (status.state !== 'FINISH') {
@@ -181,12 +199,12 @@ export class Pipeline {
     if (phase === 'unseen') this.alert(`The plate of ${a.jobId} was dumped before the camera could look at it. See how it came out in the basket.`);
   }
 
-  // The print is over and stands still for a few minutes before its own file swaps the plate. This is the last look at it.
+  // The print is over and stands still for a moment before its own file swaps the plate. This is the last look at it.
   async rest(a, status) {
     if (a.end?.empty) { await this.stop(a, a.end.bad); return; } // the first stop did not take
     if (a.end || status.remainingMin < 2) return; // looked already, or the plate is about to go
     const end = await this.ended(a);
-    if (end.wait) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait}. Its plate is swapped in a few minutes either way.`); return; }
+    if (end.wait) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait}. Its plate is swapped in a moment either way.`); return; }
     a.end = end;
     if (!end.empty) { this.save(); return; }
     // The part may hang on the print head, so nothing may move. Stopping the file stops the swap in it.
@@ -221,21 +239,54 @@ export class Pipeline {
   async arrived(a) {
     const s = this.state;
     if (!(await this.light())) { this.alert('The plate was swapped, but the printer light could not be confirmed on, so the camera cannot check the new one.'); return; }
+    const front = await this.gone(a);
+    if (front) { this.hold(`${front}. Nothing else starts until it is gone`); return; }
     const plate = await this.plate.check({ useLastPrint: false });
     this.say('swap_check', { verdict: plate.verdict, why: plate.why });
-    if (plate.verdict !== 'clear') { this.hold(`${a.ran ? 'the new plate did not pass the check' : 'the plate swap did not run, or the new plate did not pass the check'} (${plate.why}). Check the number of spare plates too`); return; }
-    if (!a.ran) s.plates = Math.max(0, s.plates - 1);
+    if (plate.verdict !== 'clear') { this.hold(`${a.ran ? 'the new plate did not pass the check' : 'the plate swap did not run, or the new plate did not pass the check'} (${plate.why}).${plate.verdict === 'occupied' ? ' The old plate may still be on the bed.' : ''} Check the number of spare plates too`); return; }
+    this.moved(a);
     Object.assign(s, { active: null, fresh: true, occupiedAt: null }); this.cleared();
     this.say('plate_swapped', { plates: s.plates });
     if (s.failures >= FAILS) this.hold(`${s.failures} prints in a row failed, so it is probably the printer or the filament`);
   }
 
-  async see() { return this.detector.score(await this.frame(this.cfg.camera.url, { box: watchBox(this.plate.setup?.views.plate?.box), size: [SIZE, SIZE] })); }
+  // A swap sent by itself says nothing back. Its spare plate counts as used once the camera shows that plates have moved.
+  moved(a) { if (!a.ran) { a.ran = true; this.state.plates = Math.max(0, this.state.plates - 1); this.save(); } }
+
+  // The old plate has to be off the printer, not left on its front. If it is there, the bed pushes it off, once. Says what is wrong, or nothing.
+  async gone(a) {
+    const look = async () => { const r = await this.plate.lookAt('front'); this.say('front_check', { verdict: r.verdict, why: r.why }); return r; };
+    let seen = await look();
+    if (seen.verdict === 'occupied' && !a.pushed && this.cfg.mode === 'live') {
+      this.moved(a); a.pushed = true; this.save();
+      const swap = this.swapFile();
+      let why = swap.why;
+      try { if (!why) why = (await this.printer.moves(pushSteps(swap.home), { guard: (now, step) => this.mayMove(now, step) })).refused; } catch (e) { why = e.message; }
+      this.say('pushed', { why });
+      if (why) return `the old plate is stuck on the front of the printer, and it could not be pushed off: ${why}`;
+      seen = await look();
+    }
+    if (seen.verdict === 'clear') return null;
+    return seen.verdict === 'occupied' ? `the old plate is stuck on the front of the printer${a.pushed ? ', also after the bed pushed it' : ''}` : `the camera cannot tell whether the old plate is off the printer (${seen.why})`;
+  }
+
+  // Asked right before every step that moves the printer by itself: why not, or nothing.
+  async mayMove(now, step) {
+    const ready = this.notReady(now, null);
+    if (ready || !step.gcode) return ready;
+    if (((now.homed ? 7 : now.known || 0) & (step.needs || 0)) !== (step.needs || 0)) return 'the printer did not find its position';
+    if (!step.look) return null;
+    const seen = await this.light() ? await this.plate.lookAt('corner') : { verdict: 'unknown', why: 'the printer light could not be confirmed on' };
+    this.say('corner_check', { verdict: seen.verdict, why: seen.why });
+    return seen.verdict === 'clear' ? null : `the camera does not show the corner empty where the nozzle would touch down (${seen.why})`;
+  }
+
+  async see() { return this.detector.score(await this.frame(this.cfg.camera.url, { box: watchBox(this.plate.setup?.views.plate?.box), size: [VIEW, VIEW] })); }
   // Loose strands on the plate while nothing moves. Throws when it cannot look.
   async messy() {
     if (!this.detector) throw new Error('nothing watches for loose strands');
     const scores = [];
-    for (let i = 0; i < 3; i++) { if (i) await new Promise((r) => setTimeout(r, this.cfg.watch.gapMs)); scores.push(await this.see()); }
+    for (let i = 0; i < 3; i++) { if (i) await new Promise((r) => setTimeout(r, Math.min(this.cfg.watch.gapMs, 2000))); scores.push(await this.see()); }
     this.say('strands', { scores: scores.map((v) => +v.toFixed(2)) });
     return strands(this.state.watch, scores);
   }
@@ -250,19 +301,20 @@ export class Pipeline {
     return plate.verdict === 'clear' ? { bad: 'the plate looks empty, so the part is not where it was printed', empty: true } : {};
   }
 
-  // Looks at a running print for about a minute and a half, once a pass. A fault here never stops a print; it is only said out loud.
-  async watch(a) {
-    const c = this.cfg.watch, m = this.state.watch;
+  // Looks at a running print for about a minute and a half, once a pass. Only one look near the end, so that the end is not missed.
+  // A fault here never stops a print; it is only said out loud.
+  async watch(a, status) {
+    const c = this.cfg.watch, m = this.state.watch, looks = a.swap && status.remainingMin <= 3 ? 1 : c.looks;
     if (!this.detector) return;
     let said = 'fine', got = 0, fault;
-    for (let i = 0; i < c.looks; i++) {
+    for (let i = 0; i < looks; i++) {
       const next = Date.now() + c.gapMs;
       try {
         const p = await this.see();
         said = look(m, a.title, p); got++;
       } catch (e) { fault = e.message; if (!this.detector.session) break; }
       if (said === 'pause') break;
-      if (i < c.looks - 1) await new Promise((r) => setTimeout(r, Math.max(0, next - Date.now())));
+      if (i < looks - 1) await new Promise((r) => setTimeout(r, Math.max(0, next - Date.now())));
     }
     if (!got) { this.alert(`This print is not being watched: ${fault}.`); return; }
     m.last = said;
@@ -400,7 +452,7 @@ export class Pipeline {
         this.save();
       } });
       if (r.refused) { this.alert(`Job ${active.jobId} is waiting: ${r.refused}.`); return false; }
-      if (!r.confirmed) this.say('not_confirmed_yet', { job: active.jobId });
+      if (r.confirmed) { active.seen = true; this.save(); } else this.say('not_confirmed_yet', { job: active.jobId });
       return true;
     } catch (e) {
       this.say('send_failed', { job: active.jobId, sent, error: e.message });
@@ -430,7 +482,10 @@ export class Pipeline {
     const text = readFileSync(c.gcodeFile, 'utf8');
     if (sha256(text) !== c.gcodeSha256) return { why: 'the plate changer file is not the approved one' };
     const v = checkSwapGcode(text);
-    return v.ok ? { text } : { why: `the plate changer file is not safe: ${v.errors[0]}` };
+    if (!v.ok) return { why: `the plate changer file is not safe: ${v.errors[0]}` };
+    if (!(v.end.Y >= 0)) return { why: 'the plate changer file never says where it leaves the bed' };
+    if (!this.plate.front) return { why: 'the camera was not yet shown the empty front of the printer, so it could not tell whether an old plate is gone' };
+    return { text, home: v.end.Y };
   }
 
   // A swap by itself, for a plate that no print took away. A lost position is found again first, in the corner of the plate that the camera
@@ -445,15 +500,7 @@ export class Pipeline {
     if (lost && !this.plate.corner) return 'the printer has lost its position, and the camera was never shown the empty corner where it could find it again';
     s.occupiedAt = null;
     let moved = false, sent = false, why;
-    const guard = async (now, step) => {
-      const ready = this.notReady(now, null);
-      if (ready || !step.gcode) return ready;
-      if (((now.homed ? 7 : now.known || 0) & (step.needs || 0)) !== (step.needs || 0)) return 'the printer did not find its position';
-      if (!step.look) return null;
-      const seen = await this.light() ? await this.plate.lookAtCorner() : { verdict: 'unknown', why: 'the printer light could not be confirmed on' };
-      this.say('corner_check', { verdict: seen.verdict, why: seen.why });
-      return seen.verdict === 'clear' ? null : `the camera does not show the corner empty where the nozzle would touch down (${seen.why})`;
-    };
+    const guard = (now, step) => this.mayMove(now, step);
     const onSent = (step) => {
       moved = true;
       if (sent || !step.swap) return;
@@ -479,5 +526,15 @@ export class Pipeline {
       alert: (s.alert || 'None').slice(0, 250), plate: plate?.verdict || 'not checked',
     };
     try { await this.ha.publish(view, await this.plate.jpeg?.()); } catch (e) { this.say('home_assistant_unreachable', { error: e.message }); }
+  }
+}
+
+// Passes one after another for as long as a print needs them. pass() says { more, leftMin }. A new pass starts at most every 12 seconds.
+// After six hours the timer starts a fresh process, but never close to the end of a print.
+export async function keepUp(pass, { maxMs = 6 * 3600000, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  for (const start = now(); ;) {
+    const at = now(), { more, leftMin = 0 } = await pass();
+    if (!more || (now() - start > maxMs && leftMin > 15)) return;
+    await sleep(Math.max(3000, 12000 - (now() - at)));
   }
 }

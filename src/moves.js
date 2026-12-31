@@ -12,6 +12,15 @@ export const FIND = [
   { gcode: 'G90\nG1 Z180 F600\nM400\n', ms: 22000, needs: X | Y | Z },
 ];
 
+// For an old plate that came to rest on the front of the printer instead of dropping off. The bed pushes it on slowly, as far as it goes,
+// then backs up a little, which made it tip off the one time this was tried. Last, the bed goes back to where the swap left it, so that the
+// camera sees what it was taught. home: that place.
+export const pushSteps = (home) => [
+  { gcode: 'G90\nG1 Y180 F300\nG1 Y186.5 F200\nM400\n', ms: 60000, needs: X | Y | Z },
+  { gcode: 'G90\nG1 Y171.5 F300\nM400\n', ms: 10000, needs: X | Y | Z },
+  { gcode: `G90\nG1 Y${home} F900\nM400\n`, ms: 20000, needs: X | Y | Z },
+];
+
 // The approved swap in short pieces of at most 12 lines each, about the most that has been seen to work. Each piece says again how to
 // read its numbers and how fast to go, and lasts as long as its moves take, with room to spare.
 export function swapSteps(text, size = 9) {

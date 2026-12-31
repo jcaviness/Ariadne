@@ -9,7 +9,7 @@ import { acquireLock } from '../src/util.js';
 import { parseStl, checkMesh, footing } from '../src/mesh.js';
 import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
-import { inspectSliced, checkSwapGcode, extractSwap, addSwap, REST_MIN } from '../src/gcode3mf.js';
+import { inspectSliced, checkSwapGcode, extractSwap, addSwap, REST_S } from '../src/gcode3mf.js';
 import { swapSteps } from '../src/moves.js';
 import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
 import { parseNotice, apply, listen, neighbours, look } from '../deploy/find.mjs';
@@ -18,7 +18,7 @@ import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { discovery } from '../src/ha.js';
 import { proveWatch, watchProven } from '../src/seen.js';
-import { look as watchLook, strands, forget, total, watchBox, RULE } from '../src/watch.js';
+import { look as watchLook, strands, forget, total, watchBox, closeups, SIZE, VIEW, RULE } from '../src/watch.js';
 import { colorName } from '../src/status.js';
 import { normalize } from '../src/printer.js';
 import { tmp, config, JOB } from './helpers.js';
@@ -219,13 +219,17 @@ test('what is left on a spool counts only when the spool says so itself', () => 
 test('overlapping finds count once, faint ones not at all', () => {
   const a = [0.1, 0.1, 0.4, 0.4], b = [0.12, 0.1, 0.42, 0.4], c = [0.6, 0.6, 0.9, 0.9];
   assert.equal(+total([...a, ...b, ...c, ...c], [0.5, 0.6, 0.3, 0.05]).toFixed(2), 0.9); assert.equal(total([], []), 0);
-  assert.equal(watchBox(undefined), undefined); assert.deepEqual(watchBox([0.2, 0.05, 0.5]), [0.2, 0, 0.5]);
+  assert.equal(watchBox(undefined), undefined); assert.deepEqual(watchBox([0.2, 0.05, 0.5]), [0.2625, 0.0265, 0.44]);
+});
+test('the watch looks at close-ups that overlap, so a strand shows in several', () => {
+  const big = Buffer.alloc(VIEW * VIEW * 3); big[(500 * VIEW + 400) * 3] = 9;
+  const cut = closeups(big); assert.equal(cut.length, 12); assert.ok(cut.every((c) => c.length === SIZE * SIZE * 3)); assert.ok(cut.filter((c) => c.includes(9)).length >= 2);
 });
 test('the watch waits for a steady sign, and what this camera always sees is no sign', () => {
   const run = (m, title, levels) => levels.map((p) => watchLook(m, title, p)), n = (k, p) => Array(k).fill(p);
   assert.ok(run({}, 'a', n(300, 0.1)).every((x) => x === 'fine'));
   assert.ok(run({}, 'a', [...n(100, 0), 3, ...n(20, 0)]).every((x) => x !== 'pause'), 'one odd picture');
-  const some = {}; run(some, 'a', n(200, 0)); const few = run(some, 'a', n(30, 0.7)); assert.equal(few.at(-1), 'warn'); assert.ok(!few.includes('pause'), 'a few strands warn only');
+  const some = {}; run(some, 'a', n(200, 0)); const few = run(some, 'a', n(30, 0.5)); assert.equal(few.at(-1), 'warn'); assert.ok(!few.includes('pause'), 'a few strands warn only');
   const m = {}; run(m, 'a', n(200, 0)); const mess = run(m, 'a', n(15, 2.5)); assert.equal(mess[0], 'fine'); assert.equal(mess.at(-1), 'pause');
   const lamp = {}; run(lamp, 'a', n(2000, 0.9)); assert.ok(run(lamp, 'b', n(300, 0.9)).every((x) => x === 'fine'), 'something in view that looks like strands');
   assert.ok(run({}, 'a', n(RULE.settle - 1, 5)).every((x) => x === 'fine'));
@@ -273,7 +277,7 @@ test('a print gets a rest and then the approved swap, right before its own last 
   const z = readZip(addSwap(file, swap)), text = z.get('Metadata/plate_1.gcode')().toString(), at = body.lastIndexOf('; EXECUTABLE_BLOCK_END');
   assert.ok(text.startsWith(body.slice(0, at)) && text.endsWith(`M73 P100 R0\n${swap}M400\n${body.slice(at)}`)); assert.equal(z.get('3D/x.model')().toString(), 'm');
   const mid = text.slice(at, text.lastIndexOf('M73 P100 R0')), left = [...mid.matchAll(/^M73 P100 R(\d)$/gm)].map((m) => +m[1]);
-  assert.deepEqual(left, [5, 4, 3, 2, 1]); assert.equal([...mid.matchAll(/^M400 S10$/gm)].length, REST_MIN * 6); assert.ok(!/^G[0-3]\b/m.test(mid));
+  assert.deepEqual(left, [2, 1], 'no wait for the plate to cool'); assert.equal([...mid.matchAll(/^M400 S10$/gm)].length, REST_S / 10); assert.ok(REST_S <= 90); assert.ok(!/^G[0-3]\b/m.test(mid));
   assert.equal(z.get('Metadata/plate_1.gcode.md5')().toString(), createHash('md5').update(text).digest('hex').toUpperCase());
   assert.throws(() => addSwap(writeZip([['Metadata/plate_1.gcode', 'G1 X1\n']]), swap), /end of the sliced file/);
 });

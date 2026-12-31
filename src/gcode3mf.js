@@ -87,7 +87,7 @@ export function checkSwapGcode(text) {
     } else if (/^(M9[789]\d|M50\d|M30|M28|M29|M206|M428|G5\d(\.\d)?|G10|G20|T\d+)$/.test(code)) errors.push(`${at} uses ${cmd}, which is not allowed`);
   });
   if (moves < 4) errors.push('file has almost no movement, so it cannot be a plate swap');
-  return { ok: !errors.length, errors, moves };
+  return { ok: !errors.length, errors, moves, end: pos };
 }
 
 // The maker's self-test repeats one plate swap between ";swap start N" and ";swap end". The first one also homes and probes, so
@@ -106,15 +106,16 @@ export function extractSwap(text) {
 export const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
 // Minutes a finished print stands still before its plate is swapped, so the camera can take its last look.
-export const REST_MIN = 5;
+export const REST_S = 80;
 
 // The approved swap moves, unchanged, at the end of a print's own file. The printer accepts a file that holds only a swap and then does
 // nothing (seen three times), but it does run its print to the last line, with the motors on and its position known.
-// While it rests, "minutes left" counts down to the swap: that is how a pass tells the rest from the printing and from the swap itself.
+// It does not wait for the plate to cool: a part still sticks to a warm plate, so the two drop as one. It rests just long enough for the
+// last look at the part. Meanwhile "minutes left" says 2, then 1: that is how a pass tells the rest from the printing and from the swap.
 export function addSwap(buf, swap) {
   const zip = readZip(buf), text = zip.get(PLATE)().toString('utf8'), at = text.lastIndexOf(END);
   if (at < 0 || (at > 0 && text[at - 1] !== '\n')) throw new Error('the end of the sliced file was not found');
-  const rest = Array.from({ length: REST_MIN }, (_, i) => `M73 P100 R${REST_MIN - i}\n${'M400 S10\n'.repeat(6)}`).join('');
+  const rest = [2, 1].map((left) => `M73 P100 R${left}\n${'M400 S10\n'.repeat(REST_S / 20)}`).join('');
   const out = `${text.slice(0, at)}; Ariadne: rest, then swap the plate\nM400\n${rest}M73 P100 R0\n${swap.trimEnd()}\nM400\n${text.slice(at)}`;
   const md5 = createHash('md5').update(out).digest('hex').toUpperCase();
   return writeZip([...zip].map(([name, read]) => [name, name === PLATE ? out : name === `${PLATE}.md5` ? md5 : read()]));

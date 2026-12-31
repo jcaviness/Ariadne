@@ -11,7 +11,7 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 ## Fix something
 
 - Start with `node bin/ariadne.js doctor` and `node bin/ariadne.js status` on the server. Neither one heats or moves the printer.
-- `src/pipeline.js` holds every decision, `src/gate.js` the printer check, `src/vision.js` the plate check, `src/watch.js` the check for failed prints, `src/seen.js` the proof that it works with this camera, `src/moves.js` and `addSwap` in `src/gcode3mf.js` the plate swap, `src/job.js` the job file rules, `src/status.js` the page that `STATUS.txt` shows.
+- `src/pipeline.js` holds every decision, `src/gate.js` the printer check, `src/vision.js` the plate check, `src/watch.js` the check for failed prints, `keepUp` in `src/pipeline.js` how passes follow each other during a print, `src/seen.js` the proof that it works with this camera, `src/moves.js` and `addSwap` in `src/gcode3mf.js` the plate swap, `src/job.js` the job file rules, `src/status.js` the page that `STATUS.txt` shows.
 - Run `npm test`. Add a test to `tests/pipeline.test.js` with each change to a decision.
 - `README.md` covers setup, teaching the plate and how a swap works. `ROADMAP.md` says what comes next, with an issue for each piece.
 
@@ -23,5 +23,7 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 - Never take the printer's word that a print worked: it also says "finished" when the part came loose. The camera has the last word (`ended` in `src/pipeline.js`), and nothing may skip that look or call a print good without it.
 - Never home the printer with a part on the plate. `FIND` in `src/moves.js` is the one way to find a lost position, and only after the camera has shown its corner empty.
 - Never call the check for failed prints working because it stays quiet on good prints. It works once `watch prove` passes on real strands.
+- Never make a swap wait for the bed to cool. The owner wants plates to go while they are warm, so that the part stays on its plate.
+- Never start anything after a swap before the camera has shown that the old plate is off the front (`gone`) and the new one is clear (`arrived`), and never push an old plate twice.
 - Never run two copies against one printer.
 - Never put an address, serial number, user name, password or code in this repo. It is public.
