@@ -12,7 +12,7 @@ A systemd timer starts `ariadne tick` every two minutes. While a print runs, tha
 
 1. Follow the print or plate swap already under way, and watch a running print for about a minute and a half.
 2. Read new jobs from `Inbox`, check them, slice them, and save the result in `Sliced`.
-3. Check the printer: idle, no errors, right nozzle, right filament in the slot.
+3. Check the printer: idle, no errors, right nozzle, and a slot with the right filament.
 4. Look at the plate with the camera.
 5. Bring `STATUS.txt` in the print folder up to date: what is loaded, plates left, and how each job is doing.
 
@@ -64,6 +64,29 @@ A paused print is stopped only with the changer on, a spare plate loaded and the
 
 A part that stands on too small a foot is the usual reason a print comes loose, so that is checked before slicing (`footing` in `src/mesh.js`): a small foot gets a flat rim, one that cannot hold gets the job refused with the reason.
 
+### Which filament it takes
+
+A job names the type and, if it matters, a color. The slot is Ariadne's choice (`src/filament.js`): the right type, the nearest color, the slot that the rest of the set used, enough left on it where the printer knows that, then the least used one. The job's result says which slot and why. A job can still name a slot, and then only that one is used.
+
+When a slot runs out, does not feed or gets stuck, the printer pauses and an alert goes out. After five minutes without anyone stepping in, Ariadne stops that print, drops its plate and starts it over from another slot that fits, three times at most. The bad slot is left out until another spool is in it or someone presses Resume. With no other slot that fits, the print stays paused. This has not happened on the real printer yet.
+
+### Prints that need several plates
+
+Each plate is a job of its own, and `set` in the job files ties them together (`src/sets.js`). A set starts once all its plates are accepted, and prints in order from one color.
+
+| In the middle of a set | What Ariadne does |
+| --- | --- |
+| a plate fails | its plate goes into the basket, the others go on, and it is printed once more at the end with a rim around its foot |
+| it fails again | the set ends without it, and the alert says which plate is missing |
+| two plates in a row fail | stops, since it is probably the printer or the filament |
+| the changer runs out of plates | waits, and goes on where it was once there are new ones |
+
+At the end one message says how many plates came out. A set has not been printed on the real printer yet.
+
+### Parts that help it
+
+`parts/` holds things to print for the setup itself, with a note on what each one is for.
+
 ## Set up
 
 Needs a Linux server with Node 20 or newer and git. Everything goes in your own home folder: no root, and no package on the machine is added or updated.
@@ -103,7 +126,7 @@ deploy/setup.sh find
 
 ### Home Assistant
 
-The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. Without a broker login, `ARIADNE_HA_URL` and `ARIADNE_HA_TOKEN` do the same through Home Assistant's web address, except that the plate count is then set with `ariadne plates`. The entities turn unavailable when Ariadne has not reported for half an hour. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
+The printer, plate and picture entities create themselves over MQTT on the first pass once the `ARIADNE_HA_MQTT_*` lines are filled in. Without a broker login, `ARIADNE_HA_URL` and `ARIADNE_HA_TOKEN` do the same through Home Assistant's web address, except that the plate count is then set with `ariadne plates`. The MQTT route does not encrypt what it sends, its login included, so use it only with a broker on the same machine or your own home network; otherwise use the web address. The entities turn unavailable when Ariadne has not reported for half an hour. `ha/ariadne.yaml` adds the phone alert, and its first lines say how to load it.
 
 ### Teach it the plate
 

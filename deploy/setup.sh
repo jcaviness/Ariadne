@@ -169,15 +169,17 @@ install_all() {
 
 trial() { # its own folders, and no printer, camera or broker address reaches it
   local t; t=$(mktemp -d); mkdir -p "$t/jobs/Inbox"
+  if [ -n "${1:-}" ]; then cp "$1"/*.json "$1"/*.scad "$t/jobs/Inbox/"; else
   cp "$SRC/tests/fixtures/spinning_top.scad" "$t/jobs/Inbox/"
   cat > "$t/jobs/Inbox/ZZ-TEST-TOP_job.json" <<'J'
 { "job_id": "ZZ-TEST-TOP", "source_file": "spinning_top.scad", "mode": "dry_run_fallback", "filament": { "type": "PLA" }, "ams_lite": { "target_slot": 1 }, "layer_height_mm": 0.2, "infill_pct": 15 }
 J
+  fi
   env -i HOME="$HOME" PATH="$PATH" ARIADNE_ENV_FILE=/nonexistent ARIADNE_MODE=dry_run ARIADNE_STATE_DIR="$t/state" ARIADNE_STORAGE=local ARIADNE_LOCAL_DIR="$t/jobs" \
     ARIADNE_SLICER_BIN="$ORCA_BIN" ARIADNE_SLICER_PROFILES="$PROFILES" node "$SRC/bin/ariadne.js" tick
   ls -l "$t/jobs/Sliced"
-  [ -s "$t/jobs/Sliced/ZZ-TEST-TOP.gcode.3mf" ] || die "no sliced file came out; look in $t"
-  say "done     the test top was sliced for the A1 mini. Nothing was sent anywhere. Files: $t"
+  local j n; for j in "$t"/jobs/Inbox/*.json; do n=$(sed -n 's/.*"job_id": *"\([^"]*\)".*/\1/p' "$j" | head -1); [ -s "$t/jobs/Sliced/$n.gcode.3mf" ] || die "no sliced file came out for $n; look in $t"; done
+  say "done     sliced for the A1 mini. Nothing was sent anywhere. Files: $t"
 }
 
 ask() { local v; read -rp "$1 (Enter keeps the current one): " v; [ -z "$v" ] || printf '%s' "$v" | set_env "$2"; }
@@ -249,6 +251,6 @@ remove() {
 }
 
 case ${1:-check} in
-  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; adopt) adopt ;; find) find_printer "${2:-}" ;; swap) swap "${2:-}" ;; watch) watch ;; remove) remove ;;
+  check) check ;; install) install_all ;; trial) trial "${2:-}" ;; connect) connect "${2:-}" ;; adopt) adopt ;; find) find_printer "${2:-}" ;; swap) swap "${2:-}" ;; watch) watch ;; remove) remove ;;
   *) die "use check, install, trial, connect, adopt, find, swap, watch or remove" ;;
 esac

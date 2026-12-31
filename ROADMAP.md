@@ -14,6 +14,8 @@ Each line has an issue with what is known, what is left and when it is done. Tak
 
 Live printing stays off until 1 to 3 are done.
 
+Then a real set of two plates from start to end, `parts/plate-rack`: #25
+
 ## Next: the owner out of the loop
 
 - Drive connected, and a first job sent and followed up by Gemini: #19
@@ -23,12 +25,11 @@ Live printing stays off until 1 to 3 are done.
 ## Later
 
 - Parts that come loose in one piece, and poor surfaces: #21
-- A word before plates or filament run out: #22
 - Why the printer ignores a file with only a swap, if that ever matters: #12
 
 ## Built
 
-Checking and slicing jobs, the check for parts on too small a foot, the plate check with its proof, the printer's light, filament and slots in `STATUS.txt`, watching a print in close-ups without a gap and pausing it, the swap at the end of each print while the plate is warm, looking whether the old plate is gone and pushing it off once, dumping failed prints, finding a lost position, Home Assistant status and phone alerts. Issues #2 to #9 are about the first version, which pull request #10 replaces; close them once it is merged.
+Checking and slicing jobs, the check for parts on too small a foot, the plate check with its proof, the printer's light, filament and slots in `STATUS.txt`, watching a print in close-ups without a gap and pausing it, the swap at the end of each print while the plate is warm, looking whether the old plate is gone and pushing it off once, dumping failed prints, finding a lost position, Home Assistant status and phone alerts, the slot picked by type, color and what is left, another slot when one runs out, sets of plates with one more try for a failed one, and a word when more plates are needed than loaded. Issues #2 to #9 are about the first version, which pull request #10 replaces; close them once it is merged.
 
 ## Not wanted
 

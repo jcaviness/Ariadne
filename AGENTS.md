@@ -11,8 +11,8 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 ## Fix something
 
 - Start with `node bin/ariadne.js doctor` and `node bin/ariadne.js status` on the server. Neither one heats or moves the printer.
-- `src/pipeline.js` holds every decision, `src/gate.js` the printer check, `src/vision.js` the plate check, `src/watch.js` the check for failed prints, `keepUp` in `src/pipeline.js` how passes follow each other during a print, `src/seen.js` the proof that it works with this camera, `src/moves.js` and `addSwap` in `src/gcode3mf.js` the plate swap, `src/job.js` the job file rules, `src/status.js` the page that `STATUS.txt` shows.
-- Run `npm test`. Add a test to `tests/pipeline.test.js` with each change to a decision.
+- `src/pipeline.js` holds every decision, `src/gate.js` the printer check, `src/vision.js` the plate check, `src/watch.js` the check for failed prints, `keepUp` in `src/pipeline.js` how passes follow each other during a print, `src/seen.js` the proof that it works with this camera, `src/moves.js` and `addSwap` in `src/gcode3mf.js` the plate swap, `src/job.js` the job file rules, `src/filament.js` which slot a print takes, `src/sets.js` plates that belong together, `src/status.js` the page that `STATUS.txt` shows.
+- Run `npm test`. Add a test to `tests/pipeline.test.js`, or `tests/sets.test.js` for sets and filament, with each change to a decision. `tests/rig.js` is the pretend printer they share.
 - `README.md` covers setup, teaching the plate and how a swap works. `ROADMAP.md` says what comes next, with an issue for each piece.
 
 ## Never
@@ -25,5 +25,6 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 - Never call the check for failed prints working because it stays quiet on good prints. It works once `watch prove` passes on real strands.
 - Never make a swap wait for the bed to cool. The owner wants plates to go while they are warm, so that the part stays on its plate.
 - Never start anything after a swap before the camera has shown that the old plate is off the front (`gone`) and the new one is clear (`arrived`), and never push an old plate twice.
+- Never print a failed plate of a set more than once more by itself, and never go on after two failures in a row.
 - Never run two copies against one printer.
 - Never put an address, serial number, user name, password or code in this repo. It is public.
