@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ALLOWED_RESOLUTIONS, DECISION_MODEL, DEFAULT_THRESHOLDS, validateThresholds } from './decision.js';
 
 const bool = (v, d) => (v === undefined || v === '' ? d : /^(1|true|yes|on)$/i.test(v));
 const num = (v, d) => {
@@ -15,6 +16,19 @@ export function loadConfig(env = process.env) {
   const stateDir = env.ARIADNE_STATE_DIR || join(env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'ariadne');
   const mode = env.ARIADNE_MODE || 'dry_run';
   if (!['dry_run', 'live'].includes(mode)) throw new Error('ARIADNE_MODE must be dry_run or live');
+  const decisionMode = env.ARIADNE_DECISION_MODE || 'shadow';
+  if (decisionMode !== 'shadow') throw new Error('ARIADNE_DECISION_MODE must be shadow until calibrated and proven on saved frames');
+  const decisionResolution = env.ARIADNE_DECISION_RESOLUTION || 'high';
+  if (!ALLOWED_RESOLUTIONS.includes(decisionResolution)) {
+    throw new Error(`ARIADNE_DECISION_RESOLUTION must be one of ${ALLOWED_RESOLUTIONS.join(', ')}`);
+  }
+  const decisionThresholds = validateThresholds({
+    plateEmptyYes: num(env.ARIADNE_DECISION_PLATE_EMPTY_YES, DEFAULT_THRESHOLDS.plateEmptyYes),
+    plateEmptyNo: num(env.ARIADNE_DECISION_PLATE_EMPTY_NO, DEFAULT_THRESHOLDS.plateEmptyNo),
+    spaghettiYes: num(env.ARIADNE_DECISION_SPAGHETTI_YES, DEFAULT_THRESHOLDS.spaghettiYes),
+    detachedYes: num(env.ARIADNE_DECISION_DETACHED_YES, DEFAULT_THRESHOLDS.detachedYes),
+    minConfidence: num(env.ARIADNE_DECISION_MIN_CONFIDENCE, DEFAULT_THRESHOLDS.minConfidence),
+  });
   const cfg = {
     mode, stateDir,
     storage: {
@@ -35,6 +49,19 @@ export function loadConfig(env = process.env) {
     camera: { url: env.ARIADNE_CAMERA_URL || '', samples: num(env.ARIADNE_CAMERA_SAMPLES, 3), gapMs: num(env.ARIADNE_CAMERA_GAP_MS, 1500), lightMs: num(env.ARIADNE_CAMERA_LIGHT_MS, 5000) },
     // Empty: prints are not watched. Set by deploy/setup.sh watch.
     watch: { dir: env.ARIADNE_WATCH_DIR || '', looks: num(env.ARIADNE_WATCH_LOOKS, 10), gapMs: num(env.ARIADNE_WATCH_GAP_MS, 8000) },
+    // Optional Gemini Decision 2 shadow-mode evaluator. Off by default; free-tier key only (zero paid fallback).
+    decision: {
+      enabled: bool(env.ARIADNE_DECISION_ENABLED, false),
+      mode: decisionMode,
+      apiKey: env.ARIADNE_DECISION_API_KEY || '',
+      model: env.ARIADNE_DECISION_MODEL || DECISION_MODEL,
+      cameraId: env.ARIADNE_DECISION_CAMERA_ID || 'tapo_c210_bed',
+      resolution: decisionResolution,
+      timeoutMs: num(env.ARIADNE_DECISION_TIMEOUT_MS, 10000),
+      cooldownMs: num(env.ARIADNE_DECISION_COOLDOWN_MS, 300000),
+      minIntervalMs: num(env.ARIADNE_DECISION_MIN_INTERVAL_MS, 60000),
+      thresholds: decisionThresholds,
+    },
     cycler: {
       enabled: bool(env.ARIADNE_CYCLER_ENABLED, false),
       gcodeFile: env.ARIADNE_CYCLER_GCODE || '',

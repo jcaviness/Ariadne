@@ -8,6 +8,7 @@ import { loadEnv } from '../src/envfile.js';
 import { Pipeline, keepUp } from '../src/pipeline.js';
 import { PlateCheck, SPOTS, decode, snap } from '../src/vision.js';
 import { Detector, VIEW, watchBox } from '../src/watch.js';
+import { DecisionEvaluator, calibrateThresholds } from '../src/decision.js';
 import { proveWatch, watchProven } from '../src/seen.js';
 import { Printer } from '../src/printer.js';
 import { openHa } from '../src/ha.js';
@@ -29,6 +30,8 @@ ariadne plate prove <folder>       folder has clear/, occupied/ and missing/ (no
 ariadne plate check [corner|front] look at the plate now, or at one of the other spots
 ariadne watch <picture...>         how much loose plastic the spaghetti check sees in saved pictures; 0 is none
 ariadne watch prove <folder>       folder has strands/ (pictures of loose strands on this printer) and good/ (everything else it may see)
+ariadne decision eval <picture...> shadow-evaluate saved Tapo C210 bed snapshots with free-tier Gemini Decision 2 (log-only)
+ariadne decision calibrate <folder> evaluate clear/, occupied/, spaghetti/, detached/ bed snapshots and report [0, 1] thresholds
 ariadne plates <0-10>              spare plates in the changer
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
 ariadne swapfrom <file>            print the swap moves found in the maker's self-test G-code
@@ -40,6 +43,7 @@ const [cmd, sub, ...rest] = process.argv.slice(2);
 let plate; // read after the lock is held, so it is never out of date
 const pipeline = (more) => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: (memory) => openHa(cfg, memory), ...more });
 const PIC = /\.(jpe?g|png|bmp)$/i;
+const mimeFor = (f) => (/\.png$/i.test(f) ? 'image/png' : /\.webp$/i.test(f) ? 'image/webp' : /\.bmp$/i.test(f) ? 'image/bmp' : 'image/jpeg');
 
 const plateBox = () => plate.setup.views.plate?.box;
 const lightOn = async () => { if (await new Printer(cfg.printer).light()) await new Promise((r) => setTimeout(r, cfg.camera.lightMs)); };
@@ -66,6 +70,9 @@ async function doctor() {
     must(plate.front, 'the camera was not shown and proven on the front of the printer yet, so it could not tell whether an old plate is gone');
   });
   await step('Home Assistant', async () => { const ha = openHa(cfg, {}); must(ha, 'address not set'); await ha.test(); });
+  if (cfg.decision?.enabled) {
+    console.log(`shadow decision-2: enabled (mode=${cfg.decision.mode}, camera=${cfg.decision.cameraId}, key=${cfg.decision.apiKey ? 'set' : 'missing'})`);
+  }
   console.log(`mode  ${cfg.mode}`);
   for (const p of liveProblems(cfg, { visionReady: plate.ready, watchReady: watchProven(cfg, plateBox()) })) console.log(`blocks live printing: ${p}`);
   return bad ? 1 : 0;
@@ -109,7 +116,7 @@ async function plateCommand() {
 
 // Everything but the detector is read again for each pass, so a changed setting or a typed command counts from the next one.
 function ticker(lock) {
-  let detector, first = true;
+  let detector, decision, first = true;
   return async () => {
     const release = await lock(!first);
     if (!release) return { more: false };
@@ -119,16 +126,46 @@ function ticker(lock) {
       if (!first) cfg = loadConfig(loadEnv());
       first = false; plate = new PlateCheck(cfg);
       if (detector?.dir !== cfg.watch.dir) detector = cfg.watch.dir ? new Detector(cfg.watch.dir) : null;
-      const p = pipeline({ detector }), { status } = await p.tick();
+      if (!cfg.decision?.enabled) decision = null;
+      else if (!decision) decision = new DecisionEvaluator(cfg);
+      else decision.cfg = cfg.decision;
+      const p = pipeline({ detector, decision }), { status } = await p.tick();
       return { more: p.more(status), leftMin: status?.remainingMin };
     } finally { clearTimeout(stuck); release(); }
   };
 }
 
+async function decisionCommand() {
+  if (!['eval', 'calibrate'].includes(sub) || !rest.length) {
+    throw new Error('usage: decision eval <picture...> or decision calibrate <folder>');
+  }
+  const ev = new DecisionEvaluator(cfg);
+  if (sub === 'eval') {
+    for (const f of rest) {
+      const r = await ev.evaluate(readFileSync(f), { mimeType: mimeFor(f), sourceHint: f, stage: 'cli_eval', force: true });
+      console.log(JSON.stringify({ file: f, verdict: r.verdict, failure: r.failure, scores: r.scores, fallback: r.fallback, reason: r.reason }));
+    }
+    return 0;
+  }
+  const samples = [];
+  for (const label of ['clear', 'occupied', 'spaghetti', 'detached']) {
+    const dir = join(rest[0], label);
+    for (const f of existsSync(dir) ? readdirSync(dir).filter((x) => PIC.test(x)) : []) {
+      const full = join(dir, f);
+      const r = await ev.evaluate(readFileSync(full), { mimeType: mimeFor(f), sourceHint: full, stage: 'cli_calibrate', force: true });
+      samples.push({ name: f, label, answers: r.answers, reason: r.reason });
+    }
+  }
+  const cal = calibrateThresholds(samples, cfg.decision.thresholds);
+  console.log(JSON.stringify(cal, null, 2));
+  return cal.ok ? 0 : 1;
+}
+
 async function main() {
   if (cmd === 'swapfrom') { try { process.stdout.write(extractSwap(readFileSync(sub, 'utf8'))); return 0; } catch (e) { console.log(e.message); return 1; } }
   if (cmd === 'swapfile') { const t = readFileSync(sub, 'utf8'), c = checkSwapGcode(t); console.log(c.ok ? `ok ${sha256(t)}` : c.errors.join('\n')); return c.ok ? 0 : 1; }
-  if (!['tick', 'doctor', 'plate', 'plates', 'watch', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
+  if (!['tick', 'doctor', 'plate', 'plates', 'watch', 'decision', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
+  if (cmd === 'decision') return await decisionCommand();
   if (cmd === 'plate' && sub === 'snap') return await plateCommand(); // only reads the camera, so it never holds up a print
   if (cmd === 'watch') {
     if (!cfg.watch.dir || !sub) throw new Error(sub ? 'the spaghetti check is switched off; run deploy/setup.sh watch' : 'usage: watch <picture...> or watch prove <folder>');
