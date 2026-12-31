@@ -10,19 +10,23 @@ import { decode } from './vision.js';
 import { watchProven } from './seen.js';
 import { Detector, VIEW, look, strands, forget, watchBox } from './watch.js';
 import { statusText } from './status.js';
+import { pickSlot, spool, colorName } from './filament.js';
+import { plates, setIds, setView, clash, queue } from './sets.js';
 import { FIND, swapSteps, pushSteps } from './moves.js';
 
 const GUIDE = new URL('../PRINTING.md', import.meta.url);
 // A job that is refused, or asks for filament that is not there, is for its sender to put right. The phone hears of it only after this long.
 const SENDER = 20 * 60000;
 
-const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, fresh: false, failures: 0, occupiedAt: null, alert: '', tries: 0, needPicture: false, pressed: {}, watch: {}, trays: null, page: {} };
+const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, fresh: false, failures: 0, occupiedAt: null, alert: '', tries: 0, needPicture: false, pressed: {}, watch: {}, trays: null, page: {}, bad: {}, used: {}, sets: {} };
 // Two looks at a plate that is not clear only count together when they are this close.
 const LOOKS = [60000, 10 * 60000];
 // Long enough for the moves of a swap that was sent by itself. The printer says nothing about them.
 const SWAP_MS = 4 * 60000;
 // This many failed prints in a row point at the printer or the filament, not at the part.
 const FAILS = 2;
+// The printer waits this long for someone to put its filament right before the print moves to another slot.
+const FEED_MS = 5 * 60000;
 // The words the Family Board card already understands.
 const BOARD_STATUS = { PREPARE: 'preparing', SLICING: 'preparing', PAUSE: 'paused' };
 const PAUSED = 'Ariadne paused this print because the camera sees what looks like loose strands. Look at it, then resume or stop it on the printer.';
@@ -55,12 +59,15 @@ export class Pipeline {
     if (text !== this.state.alert) { this.state.alert = text; if (text) this.say('alert', { text }); }
   }
   hold(why) { this.state.hold = { why, at: new Date(this.now()).toISOString() }; this.settle(); this.save(); }
-  // Only ends a stop. Pressed at any other time it changes nothing, so it cannot drop a print that is running.
+  // Ends a stop, and lets slots that were in trouble be used again. It never drops a print that is running.
   resume() {
-    if (!this.state.hold) { this.say('nothing_to_resume', {}); return; }
+    if (!this.state.hold) {
+      this.say(Object.keys(this.state.bad).length ? 'slots_cleared' : 'nothing_to_resume', {});
+      this.state.bad = {}; this.save(); return;
+    }
     // A print we lost track of is never started again by itself.
-    for (const j of Object.values(this.state.jobs)) if (j.phase === 'printing') j.phase = 'failed';
-    Object.assign(this.state, { hold: null, active: null, fresh: false, failures: 0, occupiedAt: null, alert: '', tries: 0 });
+    for (const j of Object.values(this.state.jobs)) if (j.phase === 'printing') Object.assign(j, { phase: 'failed', tell: true });
+    Object.assign(this.state, { hold: null, active: null, fresh: false, failures: 0, occupiedAt: null, alert: '', tries: 0, bad: {} });
     this.save(); this.say('resumed', {});
   }
   setPlates(n) { if (!Number.isInteger(n) || n < 0 || n > 10) throw new Error('plates must be 0 to 10'); this.state.plates = n; this.save(); }
@@ -73,13 +80,48 @@ export class Pipeline {
     return !!a.stopping || this.now() - a.at < 3 * 60000 || (status.job === a.title && RUNNING.includes(status.state));
   }
 
+  // A slot in trouble counts again once its spool was taken out or changed, and so does what was printed from it.
+  spools(trays) {
+    const s = this.state; s.trays = trays;
+    for (const t of trays) for (const kept of [s.bad, s.used]) if (kept[t.slot] && kept[t.slot].spool !== spool(t)) delete kept[t.slot];
+  }
+
+  // The slot this job prints from: { slot, why }, or { none: why it has to wait }.
+  pick(j, trays, skip = {}) {
+    const s = this.state, of = (kept, key) => Object.fromEntries(Object.entries(kept).map(([n, v]) => [n, v[key]]));
+    const mates = j.set ? Object.values(plates(s.jobs, j.set.id)).map(([, m]) => m).filter((m) => m !== j) : [];
+    const want = j.job.filament, same = (m) => m.job?.filament.type === want.type && (!want.color || m.job.filament.color === want.color);
+    const begun = mates.filter((m) => m.tray && same(m)).sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+    const rest = [j, ...mates.filter((m) => m.phase === 'ready' && same(m))].reduce((g, m) => g + (m.grams || 0), 0);
+    return pickSlot(j.job, trays, { grams: j.grams, rest, skip: { ...of(s.bad, 'why'), ...skip }, used: of(s.used, 'g'), lock: begun[0]?.tray.color, prefer: begun.at(-1)?.tray.slot });
+  }
+
+  // Says once how a set came out, and reminds of missing plates for a while.
+  sets() {
+    const s = this.state;
+    for (const id of setIds(s.jobs)) {
+      const v = setView(s.jobs, id);
+      if (!v.over) { delete s.sets[id]; continue; }
+      if (!s.sets[id]) { s.sets[id] = this.now(); this.say('set_done', { set: id, printed: v.printed, of: v.of, missing: v.bad }); }
+      if (v.bad.length && this.now() - s.sets[id] < SENDER) this.alert(`Set ${id} is finished, but ${v.printed} of ${v.of} plates came out. Look at plate ${v.bad.join(' and ')}.`);
+    }
+  }
+
+  // What happened to a job, next to its files in Done, for whoever sent it.
+  async report() {
+    for (const [id, j] of Object.entries(this.state.jobs).filter(([, x]) => x.tell)) {
+      const r = { job_id: id, part_name: j.name || undefined, set: j.set, result: j.phase === 'ready' ? 'will be printed again' : { done: 'printed', failed: 'failed', unseen: 'not seen by the camera' }[j.phase] || j.phase, why: j.phase === 'ready' ? j.again?.why : j.why, minutes: j.minutes, grams: j.grams, prints: j.runs };
+      try { await this.store.put('Done', `${id}.result.json`, Buffer.from(JSON.stringify(r, null, 2))); delete j.tell; } catch (e) { this.say('report_failed', { job: id, error: e.message }); }
+    }
+  }
+
   // One pass. The timer starts one every two minutes; everything it needs to remember is on disk.
   async tick() {
     this.raised = []; this.lit = undefined;
     if (this.ha) await this.commands();
     let status = null;
     if (this.cfg.printer.host) {
-      try { status = await this.printer.status(); this.state.trays = status.trays; } catch (e) { this.say('printer_unreachable', { error: e.message }); }
+      try { status = await this.printer.status(); this.spools(status.trays); } catch (e) { this.say('printer_unreachable', { error: e.message }); }
     }
     let plate = null;
     try {
@@ -90,7 +132,7 @@ export class Pipeline {
     } catch (e) {
       this.alert('Ariadne ran into a fault and could not finish its last pass.'); throw e;
     } finally {
-      this.settle(); await this.tell(status); this.save();
+      this.sets(); this.settle(); await this.report(); await this.tell(status); this.save();
       if (this.ha) await this.publish(status, plate);
     }
     return { status, plate, state: this.state, messages: this.messages };
@@ -148,10 +190,11 @@ export class Pipeline {
       return;
     }
     if (RUNNING.includes(status.state)) {
-      a.seen = true;
+      a.seen = true; a.layer = Math.max(a.layer || 0, status.layer || 0);
+      if (status.state !== 'PAUSE') delete a.feed;
       if (status.progress >= 100) { a.over ||= this.now(); if (a.swap && this.now() - a.over > SWAP_LATE) this.alert(`Print ${a.jobId} has ended, but its plate swap has not. Nothing else starts until the printer says it is done.`); }
       const seen = this.state.watch.title === a.title && this.state.watch.paused;
-      if (status.state === 'PAUSE') { if (!(seen && await this.giveUp(a))) this.alert(seen ? PAUSED : 'The printer is paused.'); }
+      if (status.state === 'PAUSE') { if (!(seen ? await this.giveUp(a) : await this.refeed(a, status))) this.alert(seen ? PAUSED : a.feed?.text || 'The printer is paused.'); }
       else if (status.state === 'RUNNING' && a.swap && status.progress >= 100) await this.rest(a, status);
       else if (status.state === 'RUNNING') { if (seen) { a.kept = true; delete a.stopping; } await this.watch(a, status); }
       return;
@@ -164,6 +207,7 @@ export class Pipeline {
       // IDLE can appear for a moment before a new job starts.
       if (status.state === 'IDLE' && this.now() - a.at < 3 * 60000) return;
       if (this.state.jobs[a.jobId].phase === 'printing') this.close(a, { bad: a.stopping });
+      if (a.moved && !a.layer && await this.untouched()) return;
       if (a.stopping && !a.end?.empty) { await this.dump(a.jobId, status, a.stopping); return; }
       await this.picture();
       this.hold(a.stopping ? `print ${a.jobId} failed: ${a.stopping}` : `print ${a.jobId} did not finish`);
@@ -194,9 +238,58 @@ export class Pipeline {
     const s = this.state, job = s.jobs[a.jobId], phase = !end ? 'unseen' : 'bad' in end ? 'failed' : 'done';
     Object.assign(job, { phase, why: end?.bad, finishedAt: new Date(this.now()).toISOString() }); s.needPicture = true;
     if (phase !== 'done' && s.watch.title === a.title) forget(s.watch);
+    const run = job.runs?.at(-1);
+    if (run) Object.assign(run, { ended: job.finishedAt, result: { done: 'printed', failed: 'failed', unseen: 'not seen by the camera' }[phase], why: end?.bad });
+    job.tell = true; this.again(a, job, phase, end?.bad);
     s.failures = phase === 'done' ? 0 : phase === 'failed' ? (s.failures || 0) + 1 : s.failures;
     this.say({ done: 'print_done', failed: 'print_failed', unseen: 'print_not_seen' }[phase], { job: a.jobId, why: end?.bad });
     if (phase === 'unseen') this.alert(`The plate of ${a.jobId} was dumped before the camera could look at it. See how it came out in the basket.`);
+  }
+
+  // Does this print get another try? From another slot when only the filament was in the way. A plate of a set gets one more after the
+  // others, with a brim to hold it. A single print that failed is for its sender to change.
+  again(a, job, phase, why) {
+    if (phase !== 'failed' || !why) return;
+    if (a.moved && (job.again?.moves || 0) < 3) job.again = { ...job.again, why, moves: (job.again?.moves || 0) + 1 };
+    else if (!a.moved && job.set && !job.again?.last) job.again = { ...job.again, why, last: true, slice: job.job.brim !== 'none' && job.job.brim !== 'outer' };
+    else return;
+    Object.assign(job, { phase: 'ready', why: undefined });
+  }
+
+  // The printer paused by itself because a slot ran out or does not feed. With another slot that will do, the print starts over from there
+  // on a new plate. Until then someone can still put it right at the printer.
+  async refeed(a, status) {
+    const job = this.state.jobs[a.jobId], trouble = status.badSlots?.includes(a.slot) ? status.feed || 'has a filament problem' : status.feed;
+    if (!trouble || !a.slot) return false;
+    a.feed ||= { at: this.now() };
+    const other = a.swap && !job.job.ams_lite?.target_slot ? this.pick(job, status.trays, { [a.slot]: trouble }) : { none: 'nothing else to print from' };
+    a.feed.text = `Print ${a.jobId} is paused: slot ${a.slot} ${trouble}.${other.slot ? ` It starts over from slot ${other.slot} in a few minutes.` : ' Put its filament right, then resume on the printer.'}`;
+    if (!other.slot || this.now() - a.feed.at < FEED_MS) return false;
+    this.state.bad[a.slot] = { why: trouble, spool: spool(status.trays.find((t) => t.slot === a.slot)) };
+    a.moved = true;
+    return this.stop(a, `slot ${a.slot} ${trouble}`);
+  }
+
+  // A print that never laid down a layer leaves the plate as it was. Then no plate has to go.
+  async untouched() {
+    if (this.state.failures >= FAILS || !(await this.light()) || (await this.plate.check({ useLastPrint: false })).verdict !== 'clear') return false;
+    Object.assign(this.state, { active: null, fresh: true, occupiedAt: null }); this.cleared();
+    return true;
+  }
+
+  // A plate that failed in the middle of a set is sliced again with a brim before its second try. The old file stays when that fails.
+  async redo() {
+    for (const [id, j] of Object.entries(this.state.jobs).filter(([, x]) => x.phase === 'ready' && x.again?.slice)) {
+      const work = join(this.cfg.stateDir, 'jobs', id), local = join(work, `source${/\.scad$/i.test(j.job.source_file) ? '.scad' : '.stl'}`), to = join(work, 'again');
+      delete j.again.slice;
+      try {
+        mkdirSync(to, { recursive: true });
+        const r = await this.prepareJob({ ...j.job, brim: 'outer' }, local, to, this.cfg);
+        if (r.ok) Object.assign(j, { file: r.file, fileSha: sha256(readFileSync(r.file)), minutes: r.sliced?.minutes, grams: r.sliced?.grams });
+        this.say('sliced_again', { job: id, ok: r.ok, errors: r.errors });
+      } catch (e) { this.say('sliced_again', { job: id, ok: false, errors: [e.message] }); }
+      this.save();
+    }
   }
 
   // The print is over and stands still for a moment before its own file swaps the plate. This is the last look at it.
@@ -339,6 +432,7 @@ export class Pipeline {
 
   // Read new jobs, check them, slice them, and put the result in Sliced.
   async intake() {
+    await this.redo();
     let files;
     try { files = await this.store.list('Inbox'); } catch (e) { this.alert('The print inbox cannot be read.'); this.say('inbox_unreadable', { error: e.message }); return; }
     // Taking a job's file out of Inbox before it prints takes the job back.
@@ -370,13 +464,13 @@ export class Pipeline {
       return;
     }
     if (known?.phase === 'done') { this.alert(`Job ${id} was already printed. Give a new job its own number.`); return; }
-    const work = join(this.cfg.stateDir, 'jobs', id);
+    const no = clash(this.state.jobs, id, job), work = join(this.cfg.stateDir, 'jobs', id);
     mkdirSync(work, { recursive: true });
     const local = join(work, `source${/\.scad$/i.test(job.source_file) ? '.scad' : '.stl'}`);
     writeFileSync(local, source);
-    this.say('slicing', { job: id });
+    if (!no) this.say('slicing', { job: id });
     let r;
-    try { r = await this.prepareJob(job, local, work, this.cfg); } catch (e) {
+    try { r = no ? { ok: false, stage: 'set', errors: [no] } : await this.prepareJob(job, local, work, this.cfg); } catch (e) {
       // A missing slicer or profile is a setup fault, not the job's. Leave the job alone and try again next time.
       if (/could not start|ENOENT|profile not found/.test(e.message)) { this.alert('The slicer is not set up on this machine, so jobs cannot be prepared.'); this.say('setup_error', { error: e.message }); return; }
       r = { ok: false, stage: 'prepare', errors: [e.message] };
@@ -386,7 +480,7 @@ export class Pipeline {
     await this.store.put('Sliced', `${id}.slice_report.json`, Buffer.from(JSON.stringify(report, null, 2)));
     const files2 = [f, src], name = String(job.part_name || '').replace(/\s+/g, ' ').slice(0, 60), since = this.now(), old = job.replaces !== id && this.state.jobs[job.replaces];
     if (old && ['ready', 'dry_run_ok', 'rejected'].includes(old.phase)) old.phase = 'replaced';
-    this.state.jobs[id] = !r.ok ? { hash, name, phase: 'rejected', errors: r.errors, files: files2, since } : { hash, name, phase: job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live' ? 'dry_run_ok' : 'ready', live: this.cfg.mode === 'live', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, since };
+    this.state.jobs[id] = !r.ok ? { hash, name, phase: 'rejected', errors: r.errors, files: files2, since, set: no ? undefined : job.set } : { hash, name, phase: job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live' ? 'dry_run_ok' : 'ready', live: this.cfg.mode === 'live', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, grams: r.sliced?.grams, set: job.set, since };
     this.save();
     if (old?.phase === 'replaced') await this.archive(job.replaces);
     if (r.ok) this.say('sliced', { job: id, minutes: r.sliced?.minutes, mode: job.mode });
@@ -395,19 +489,22 @@ export class Pipeline {
   // Decide the next move for the oldest ready job: print, swap the plate, wait, or stop.
   async next(status) {
     const s = this.state;
-    const line = Object.entries(s.jobs).filter(([, j]) => j.phase === 'ready' || (this.cfg.mode !== 'live' && j.phase === 'dry_run_ok')).sort((a, b) => a[1].since - b[1].since);
+    const line = queue(s.jobs, this.cfg.mode === 'live' ? ['ready'] : ['ready', 'dry_run_ok']);
     for (const [, j] of line) delete j.why;
     if (s.hold || !line.length) return null;
     if (!status) { this.alert(`Job ${line[0][0]} is ready, but the printer cannot be reached.`); return null; }
     // A job whose filament is not loaded lets the others go first.
+    // A set starts once all of its plates are accepted, so that a missing one is found before the first has printed.
     const fits = ([id, j]) => {
-      j.why = printerReady(status, j.job, this.cfg.limits).filament || undefined;
+      const v = j.set && setView(s.jobs, j.set.id), short = v && !v.begun ? v.missing : [], pick = this.pick(j, status.trays);
+      j.pick = pick.none ? undefined : pick;
+      j.why = short.length ? `its set still needs plate ${short.join(' and ')}` : pick.none || printerReady(status, this.withSlot(j), this.cfg.limits).filament || undefined;
       if (j.why) this.late(j, `Job ${id} is waiting: ${j.why}.`);
       return !j.why;
     };
     const [id, j] = line.filter(fits)[0] || [];
     if (!id) return null;
-    const ready = printerReady(status, j.job, this.cfg.limits);
+    const ready = printerReady(status, this.withSlot(j), this.cfg.limits);
     j.why = ready.block[0] || ready.wait[0];
     if (ready.block.length) { this.alert(`Job ${id} is waiting: ${ready.block[0]}.`); return null; }
     if (ready.wait.length) { this.say('waiting', { job: id, why: ready.wait[0] }); return null; }
@@ -418,7 +515,7 @@ export class Pipeline {
     this.say('plate_check', { job: id, verdict: plate.verdict, why: plate.why });
     j.why = { clear: undefined, occupied: 'the plate is not clear, a swap comes first', unknown: 'the camera cannot tell whether the plate is clear' }[plate.verdict];
     if (this.cfg.mode !== 'live') {
-      this.say('would', { job: id, action: { clear: 'print', occupied: 'swap the plate, then check again', unknown: 'wait and alert' }[plate.verdict] });
+      this.say('would', { job: id, action: { clear: 'print', occupied: 'swap the plate, then check again', unknown: 'wait and alert' }[plate.verdict], slot: j.pick.slot, slot_why: j.pick.why });
       return plate;
     }
     const problems = liveProblems(this.cfg, { visionReady: this.plate.ready, watchReady: this.watchReady() });
@@ -434,6 +531,7 @@ export class Pipeline {
     return plate;
   }
 
+  withSlot(j) { return { ...j.job, ams_lite: { target_slot: j.pick.slot } }; }
   title(id) { return `ariadne-${id}-${this.now().toString(36)}`; }
 
   // Asked once more right before the start command: slicing and sending the file can take minutes.
@@ -446,9 +544,12 @@ export class Pipeline {
     const s = this.state, job = s.jobs[active.jobId];
     let sent = false;
     try {
-      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, guard: (now) => this.notReady(now, job.job), onSent: () => {
+      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, guard: (now) => this.notReady(now, this.withSlot(job)), onSent: () => {
         sent = true; Object.assign(s, { active, tries: 0, fresh: false, needPicture: true });
-        Object.assign(job, { phase: 'printing', startedAt: active.at, why: undefined });
+        const tray = s.trays?.find((t) => t.slot === active.slot) || {}, at = new Date(active.at).toISOString();
+        Object.assign(job, { phase: 'printing', startedAt: active.at, why: undefined, tray: { slot: active.slot, type: tray.type, color: tray.color, why: job.pick.why } });
+        (job.runs ||= []).push({ slot: active.slot, filament: tray.type, color: colorName(tray.color), slot_why: job.pick.why, started: at });
+        s.used[active.slot] = { spool: spool(tray), g: (s.used[active.slot]?.g || 0) + (job.grams || 0) };
         this.save();
       } });
       if (r.refused) { this.alert(`Job ${active.jobId} is waiting: ${r.refused}.`); return false; }
@@ -470,8 +571,8 @@ export class Pipeline {
     if (swap?.why) { this.alert(`Job ${id} is waiting: ${swap.why}.`); return; }
     let file = data;
     try { if (swap) file = addSwap(data, swap.text); } catch (e) { this.hold(`the plate swap could not be added to ${id}: ${e.message}`); return; }
-    if (await this.send({ type: 'print', jobId: id, title: this.title(id), at: this.now(), swap: !!swap }, `${id}.gcode.3mf`, file, { slot: j.job.ams_lite.target_slot })) {
-      this.say('print_started', { job: id, swap: !!swap });
+    if (await this.send({ type: 'print', jobId: id, title: this.title(id), at: this.now(), swap: !!swap, slot: j.pick.slot }, `${id}.gcode.3mf`, file, { slot: j.pick.slot })) {
+      this.say('print_started', { job: id, swap: !!swap, slot: j.pick.slot, slot_why: j.pick.why });
     }
   }
 

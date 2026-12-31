@@ -41,6 +41,8 @@ export async function ftpsUpload({ host, port = 990, username, password, tlsChec
     if (!m) throw new Error('FTPS gave no data port');
     ctl.write(`STOR ${name}\r\n`);
     const sock = await open(+m[1] * 256 + +m[2], { session: ctl.getSession() });
+    // The file itself goes over this second connection, so it has to be the same printer too.
+    tlsCheck(sock);
     await expect('STOR', [125, 150]);
     await new Promise((resolve, reject) => { sock.on('error', reject); sock.end(data, resolve); });
     await expect('transfer', [226, 250]);

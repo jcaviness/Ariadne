@@ -121,20 +121,31 @@ export class Printer {
 
 const isIdle = (s) => s === 'IDLE' || s === 'FINISH' || s === 'FAILED';
 
+// What the printer says about its filament, by the wiki of its maker. These concern the slot, so another slot may do. Everything else about
+// filament (cut, stuck or broken in the print head) needs a person.
+const FEED = { 0x8005: 'did not feed', 0x8006: 'did not feed', 0x8010: 'is stuck', 0x8011: 'ran out' };
+const feeder = (code) => [0x07, 0x12].includes(code >>> 24);
+// A warning about one slot of the first filament changer names it in the third byte: 0x20 is slot 1.
+const slotOf = (h) => { const part = (h.attr >>> 8) & 0xff; return feeder(h.attr) && !((h.attr >>> 16) & 0xff) && part >= 0x20 && part <= 0x23 ? part - 0x1f : 0; };
+
 // A print that was stopped on purpose leaves this behind until the next one starts. It is not a fault.
 const STOPPED = 0x0300400c;
 
 export function normalize(r) {
-  const trays = (r.ams?.ams?.[0]?.tray || []).map((t) => ({ slot: Number(t.id) + 1, type: t.tray_type || '', color: t.tray_color || '', brand: t.tray_sub_brands || '',
+  const trays = (r.ams?.ams?.[0]?.tray || []).map((t) => ({ slot: Number(t.id) + 1, type: t.tray_type || '', color: t.tray_color || '', brand: t.tray_sub_brands || '', weight: Number(t.tray_weight) || 0,
     // Only a spool with the maker's own tag reports what is left on it.
     left: /[1-9a-f]/i.test(t.tray_uuid || '') && Number(t.remain) >= 0 ? Number(t.remain) : -1 }));
+  const err = Number(r.print_error || 0), serious = (r.hms || []).filter((h) => [1, 2].includes(h.code >>> 16));
   return {
     state: r.gcode_state, idle: isIdle(r.gcode_state), job: r.subtask_name || '',
     progress: Number(r.mc_percent ?? 0), remainingMin: Number(r.mc_remaining_time ?? 0),
     bedC: Number(r.bed_temper ?? NaN), nozzleC: Number(r.nozzle_temper ?? NaN),
-    nozzleMm: Number(r.nozzle_diameter ?? NaN), error: Number(r.print_error || 0) === STOPPED ? 0 : Number(r.print_error || 0),
+    nozzleMm: Number(r.nozzle_diameter ?? NaN), error: err === STOPPED ? 0 : err,
+    layer: Number(r.layer_num ?? 0),
+    // Trouble with the slot in use, and the slots the printer warns about. Neither is a fault of the printer itself.
+    feed: (feeder(err) && FEED[err & 0xffff]) || '', badSlots: [...new Set(serious.map(slotOf).filter(Boolean))],
     // Severity 1 and 2 (fatal, serious) sit in the top half of the code.
-    seriousHms: (r.hms || []).filter((h) => [1, 2].includes(h.code >>> 16)).length,
+    seriousHms: serious.filter((h) => !slotOf(h)).length,
     // Bits 0-2: X, Y and Z positions are known. The printer forgets them when its motors go off, about 20 minutes after a print.
     known: Number(r.home_flag ?? 0) & 7, homed: (Number(r.home_flag ?? 0) & 7) === 7,
     sdcard: r.sdcard !== false && r.sdcard !== 'NO_SDCARD', trays,

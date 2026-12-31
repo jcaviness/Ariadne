@@ -1,4 +1,4 @@
-const family = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+import { family } from './filament.js';
 
 // Is the printer itself ready for this job? wait = try again later; block = this job cannot print as things stand.
 export function printerReady(status, job, limits) {
