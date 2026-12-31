@@ -23,11 +23,20 @@ export function frameFor(corners, box) {
 }
 const cropFilter = (box) => (box && box[2] < 1 ? `crop=iw*${box[2]}:ih*${box[2]}:iw*${box[0]}:ih*${box[1]},` : '');
 
+// ffmpeg's input arguments and what goes to it on stdin. A camera address holds a login and any program on the machine can read
+// another one's arguments, so the address goes in on stdin, as a list of one input.
+export function source(input) {
+  if (typeof input !== 'string') return { args: ['-i', 'pipe:0'], input };
+  if (!/^rtsps?:/.test(input)) return { args: ['-nostdin', '-i', input] };
+  if (/[\r\n]/.test(input)) throw new Error('no picture from the camera');
+  return { args: ['-f', 'concat', '-safe', '0', '-protocol_whitelist', 'pipe,fd,rtsp,rtsps,rtp,udp,tcp,tls,crypto', '-i', 'pipe:0'],
+    input: Buffer.from(`ffconcat version 1.0\nfile '${input.replace(/'/g, "'\\''")}'\noption rtsp_transport tcp\n`) };
+}
+
 export async function decode(input, { timeoutMs = 20000, box, size: [w, h] = [W, H] } = {}) {
-  const isUrl = typeof input === 'string' && /^rtsps?:/.test(input);
-  const args = ['-nostdin', '-v', 'error', ...(isUrl ? ['-rtsp_transport', 'tcp'] : []), '-i', typeof input === 'string' ? input : 'pipe:0',
-    '-frames:v', '1', '-vf', `${cropFilter(box)}scale=${w}:${h}:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'];
-  const r = await run('ffmpeg', typeof input === 'string' ? args : args.filter((a) => a !== '-nostdin'), { timeoutMs, input: typeof input === 'string' ? undefined : input });
+  const from = source(input);
+  const args = ['-v', 'error', ...from.args, '-frames:v', '1', '-vf', `${cropFilter(box)}scale=${w}:${h}:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'];
+  const r = await run('ffmpeg', args, { timeoutMs, input: from.input });
   // ffmpeg's own message can repeat the camera address with its password, so it is never passed on.
   if (r.code !== 0 || r.stdout.length !== w * h * 3) throw new Error('no picture from the camera');
   return r.stdout;
@@ -35,7 +44,7 @@ export async function decode(input, { timeoutMs = 20000, box, size: [w, h] = [W,
 
 // One full-size picture saved on this machine, for setting the check up. Same rule on ffmpeg's own message.
 export async function snap(url, file, { timeoutMs = 20000 } = {}) {
-  const r = await run('ffmpeg', ['-nostdin', '-v', 'error', ...(/^rtsps?:/.test(url) ? ['-rtsp_transport', 'tcp'] : []), '-i', url, '-frames:v', '1', '-q:v', '2', '-y', file], { timeoutMs });
+  const from = source(url), r = await run('ffmpeg', ['-v', 'error', ...from.args, '-frames:v', '1', '-q:v', '2', '-y', file], { timeoutMs, input: from.input });
   if (r.code !== 0) throw new Error('no picture from the camera');
 }
 
@@ -318,7 +327,7 @@ export class PlateCheck {
   async jpeg() {
     if (!this.cfg.camera.url) return null;
     try {
-      const r = await run('ffmpeg', ['-nostdin', '-v', 'error', '-rtsp_transport', 'tcp', '-i', this.cfg.camera.url, '-frames:v', '1', '-vf', 'scale=960:-2', '-q:v', '5', '-f', 'mjpeg', 'pipe:1'], { timeoutMs: 15000 });
+      const from = source(this.cfg.camera.url), r = await run('ffmpeg', ['-v', 'error', ...from.args, '-frames:v', '1', '-vf', 'scale=960:-2', '-q:v', '5', '-f', 'mjpeg', 'pipe:1'], { timeoutMs: 15000, input: from.input });
       return r.code === 0 && r.stdout.length ? r.stdout : null;
     } catch { return null; }
   }

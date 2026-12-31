@@ -10,7 +10,10 @@ import { join } from 'node:path';
 import { Mqtt } from '../src/mqtt.js';
 import { Printer } from '../src/printer.js';
 import { HomeAssistant, HomeAssistantWeb, discovery } from '../src/ha.js';
-import { decode } from '../src/vision.js';
+import { decode, snap } from '../src/vision.js';
+import { createServer as tcpServer } from 'node:net';
+import { createSocket } from 'node:dgram';
+import { createHash } from 'node:crypto';
 import { parseStl, checkMesh, footing } from '../src/mesh.js';
 import { toStl } from '../src/slicer.js';
 import { config, tmp, packed } from './helpers.js';
@@ -51,7 +54,7 @@ async function fakePrinter() {
 test('printer status over the real protocol', opt, async () => {
   const p = await fakePrinter();
   const s = await new Printer(cfg()).status(); p.end();
-  assert.deepEqual([s.state, s.idle, s.nozzleMm, s.homed, s.trays[0]], ['IDLE', true, 0.4, true, { slot: 1, type: 'PLA', color: '333333FF', brand: '', left: -1 }]);
+  assert.deepEqual([s.state, s.idle, s.nozzleMm, s.homed, s.trays[0]], ['IDLE', true, 0.4, true, { slot: 1, type: 'PLA', color: '333333FF', brand: '', left: -1, weight: s.trays[0].weight }]);
   assert.ok(p.got.every((m) => !m.print));
 });
 test('another certificate is refused before the code is sent; a wrong code is refused', opt, async () => {
@@ -108,11 +111,57 @@ test('upload and start: one file, one start command, right slot', opt, async () 
   } finally { srv.forEach((s) => s.close()); p.end(); }
 });
 
+test('upload: a second connection that shows another certificate gets nothing', opt, async () => {
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=SOMEONE-ELSE', '-keyout', join(dir, 'k2.pem'), '-out', join(dir, 'c2.pem')], { stdio: 'ignore' });
+  const files = {}, p = await fakePrinter(), srv = await ftpsServer(files, { key: readFileSync(join(dir, 'k2.pem')), cert: readFileSync(join(dir, 'c2.pem')) });
+  try {
+    await assert.rejects(new Printer(cfg()).startJob({ name: 'zz.gcode.3mf', data: packed('G90\n'), title: 'zz', slot: 1 }), /certificate does not match/);
+    await wait(200); assert.equal(srv.bytes, 0); assert.deepEqual(files, {}); assert.equal(p.got.filter((m) => m.print).length, 0);
+  } finally { srv.forEach((s) => s.close()); p.end(); }
+});
+
+// A camera like the plate camera: RTSP with a login, video over the same connection. ffmpeg makes the moving picture.
+async function camera(user, pass) {
+  const udp = createSocket('udp4'), seen = { denied: 0, args: '' }, clients = new Set();
+  await new Promise((r) => udp.bind(0, '127.0.0.1', r));
+  const sdp = join(dir, 'cam.sdp');
+  const cam = spawn('ffmpeg', ['-v', 'error', '-re', '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=10', '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-g', '5', '-pix_fmt', 'yuv420p', '-bsf:v', 'dump_extra', '-f', 'rtp', '-sdp_file', sdp, `rtp://127.0.0.1:${udp.address().port}?pkt_size=1200`], { stdio: 'ignore' });
+  kids.push(cam);
+  udp.on('message', (m) => { const h = Buffer.from([0x24, 0, 0, 0]); h.writeUInt16BE(m.length, 2); for (const s of clients) s.write(Buffer.concat([h, m])); });
+  for (let i = 0; i < 50; i++) { await wait(100); try { if (/m=video/.test(readFileSync(sdp, 'utf8'))) break; } catch { /* not yet */ } }
+  const text = readFileSync(sdp, 'utf8').replace(/^SDP:\r?\n/, '').replace(/m=video \d+/, 'm=video 0').trimEnd() + '\r\na=control:t1\r\n', md5 = (s) => createHash('md5').update(s).digest('hex');
+  const srv = tcpServer((s) => {
+    let buf = ''; s.on('error', () => {}); s.on('close', () => clients.delete(s));
+    s.on('data', (d) => { buf += d.toString('latin1'); for (let e; (e = buf.indexOf('\r\n\r\n')) >= 0;) {
+      const msg = buf.slice(0, e); buf = buf.slice(e + 4); const [verb, uri] = msg.split(' '), seq = /CSeq: *(\d+)/i.exec(msg)?.[1]; if (!seq) continue;
+      const say = (code, more = '', body = '') => s.write(`RTSP/1.0 ${code}\r\nCSeq: ${seq}\r\n${more}${body ? `Content-Length: ${body.length}\r\n` : ''}\r\n${body}`);
+      const a = (k) => new RegExp(`${k}="([^"]*)"`).exec(msg)?.[1];
+      if (verb === 'OPTIONS') say('200 OK', 'Public: DESCRIBE, SETUP, PLAY, TEARDOWN\r\n');
+      else if (a('response') !== md5(`${md5(`${user}:cam:${pass}`)}:n1:${md5(`${verb}:${a('uri')}`)}`)) { seen.denied++; say('401 Unauthorized', 'WWW-Authenticate: Digest realm="cam", nonce="n1"\r\n'); }
+      else if (verb === 'DESCRIBE') { seen.args = execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8' }).split('\n').filter((l) => l.startsWith('ffmpeg')).join('\n'); say('200 OK', `Content-Base: ${uri}/\r\nContent-Type: application/sdp\r\n`, text); }
+      else if (verb === 'SETUP') { seen.tcp = /interleaved/.test(msg); say('200 OK', 'Session: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n'); }
+      else { say('200 OK', 'Session: 1\r\n'); if (verb === 'PLAY') clients.add(s); }
+    } });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  return { seen, url: (p) => `rtsp://${user}:${p}@127.0.0.1:${srv.address().port}/stream1`, close: () => { cam.kill(); srv.close(); udp.close(); clients.forEach((s) => s.destroy()); } };
+}
+test('the plate camera: a picture comes back, and its login is in no program\'s arguments', opt, async () => {
+  const cam = await camera('zz-user', 'zz-cam-pass');
+  try {
+    const px = await decode(cam.url('zz-cam-pass'), { size: [32, 18] }); assert.ok(px[0] > 200 && px[1] < 60 && px[2] < 60, 'the red picture');
+    assert.equal(cam.seen.tcp, true); assert.match(cam.seen.args, /ffmpeg .*concat/); assert.ok(!cam.seen.args.includes('zz-cam-pass'));
+    const file = join(dir, 'snap.jpg'); await snap(cam.url('zz-cam-pass'), file); assert.ok(readFileSync(file).length > 200);
+    await assert.rejects(decode(cam.url('zz-wrong'), { timeoutMs: 8000 }), (e) => e.message === 'no picture from the camera');
+  } finally { cam.close(); }
+});
+
 // Implicit FTPS in the printer's style: encrypted data channel that must reuse the control session.
-async function ftpsServer(files) {
+async function ftpsServer(files, other) {
   const opts = { key: readFileSync(join(dir, 'key.pem')), cert: readFileSync(join(dir, 'cert.pem')), maxVersion: 'TLSv1.2' };
   let name, ctl;
-  const data = tls.createServer(opts, (s) => { const b = []; s.on('data', (d) => b.push(d)); s.on('end', () => { if (!s.isSessionReused()) return ctl.write('522 session reuse required\r\n'); files[name] = Buffer.concat(b); s.end(); ctl.write('226 done\r\n'); }); });
+  const data = tls.createServer({ ...opts, ...other }, (s) => { const b = []; s.on('error', () => {}); s.on('data', (d) => { b.push(d); srv.bytes += d.length; }); s.on('end', () => { if (!s.isSessionReused()) return ctl.write('522 session reuse required\r\n'); files[name] = Buffer.concat(b); s.end(); ctl.write('226 done\r\n'); }); });
+  const srv = []; srv.bytes = 0;
   const main = tls.createServer(opts, (s) => {
     ctl = s; s.write('220 ready\r\n'); s.on('error', () => {});
     s.on('data', (d) => { for (const l of d.toString().split('\r\n').filter(Boolean)) {
@@ -121,9 +170,9 @@ async function ftpsServer(files) {
       else s.write({ USER: '331 pw\r\n', PASS: a === CODE ? '230 in\r\n' : '530 no\r\n', PASV: `227 ok (127,0,0,1,${PASV >> 8},${PASV & 255})\r\n` }[c] || '200 ok\r\n');
     } });
   });
-  data.setTicketKeys(main.getTicketKeys());
-  await Promise.all([new Promise((r) => main.listen(FTPS, r)), new Promise((r) => data.listen(PASV, r))]);
-  return [main, data];
+  if (!other) data.setTicketKeys(main.getTicketKeys());
+  await Promise.all([new Promise((r) => main.listen(FTPS, r)), new Promise((r) => data.listen(PASV, r))]); srv.push(main, data);
+  return srv;
 }
 test('Home Assistant: entities, state, picture, and buttons read once', opt, async () => {
   const ha = new HomeAssistant({ host: '127.0.0.1', port: PLAIN }), seen = {};
