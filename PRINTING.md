@@ -47,6 +47,10 @@ Go back to the owner only when nothing loaded can do the job safely. Say which f
 - The last two lines are optional. So is `"brim": "outer"`, a flat rim that helps a tall or narrow part hold on to the plate. Ariadne adds that rim by itself when the foot is small.
 - **Never stand a part on a tip, a ball or a thin edge.** The part comes loose halfway and the rest is printed as loose strands. Give it a wide flat base, turn it over, or split it into pieces that each lie flat, with a peg and hole to join them. `tests/fixtures/spinning_top.scad` shows how. Ariadne refuses a part that cannot stand and gives the size of its foot.
 
+### A test print
+
+When the owner or a check only needs something printed, print a small toy, never a plain block. The rules above still hold: a wide flat base, no supports.
+
 ### Something that needs several plates
 
 Send one design and one job per plate, each with its own `job_id`, and tie them together with `set`:
