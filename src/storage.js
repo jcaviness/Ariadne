@@ -3,6 +3,9 @@ import { join } from 'node:path';
 import { run } from './util.js';
 
 const BOX = ['Inbox', 'Sliced', 'Done'];
+// The two pages Ariadne itself keeps at the top of the print folder, for whoever sends jobs.
+const PAGES = ['STATUS.txt', 'AGENTS.md'];
+const page = (name) => { if (!PAGES.includes(name)) throw new Error('unknown page'); return name; };
 const check = (box) => { if (!BOX.includes(box)) throw new Error('unknown folder'); };
 const cleanText = (b) => Buffer.from(b.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ').replace(/[\u201c\u201d]/g, '"'));
 
@@ -12,6 +15,7 @@ export class LocalStore {
   async list(box) { check(box); return readdirSync(join(this.dir, box), { withFileTypes: true }).filter((f) => f.isFile()).map((f) => ({ name: f.name, path: f.name })); }
   async read(box, f) { check(box); return readFileSync(join(this.dir, box, f.path)); }
   async put(box, name, data) { check(box); writeFileSync(join(this.dir, box, name), data); }
+  async page(name, data) { const to = join(this.dir, page(name)); writeFileSync(`${to}.new`, data); renameSync(`${to}.new`, to); }
   async archive(f, prefix) {
     let to = join(this.dir, 'Done', `${prefix}_${f.path}`);
     if (existsSync(to)) to += `.${Date.now()}`;
@@ -39,6 +43,7 @@ export class RcloneStore {
   }
   async read(box, f) { check(box); const b = await this.rc(['cat', `${this.remote}:${box}/${f.path}`]); return f.doc ? cleanText(b) : b; }
   async put(box, name, data) { check(box); await this.rc(['rcat', `${this.remote}:${box}/${name}`], data); }
+  async page(name, data) { await this.rc(['rcat', `${this.remote}:${page(name)}`], data); }
   async archive(f, prefix) { await this.rc(['moveto', `${this.remote}:Inbox/${f.path}`, `${this.remote}:Done/${prefix}_${f.path}`]); }
 }
 

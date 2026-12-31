@@ -6,6 +6,7 @@ import { loadConfig, liveProblems } from '../src/config.js';
 import { loadEnv } from '../src/envfile.js';
 import { Pipeline } from '../src/pipeline.js';
 import { PlateCheck, decode, snap } from '../src/vision.js';
+import { Detector, SIZE, watchBox } from '../src/watch.js';
 import { Printer } from '../src/printer.js';
 import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
@@ -18,6 +19,7 @@ ariadne plate snap <folder> [count] [seconds]  save pictures from the plate came
 ariadne plate reference <view> <picture...> [--corners x,y x,y x,y x,y]
 ariadne plate prove <folder>       folder has clear/, occupied/ and missing/ (no plate on the bed), file names start with the view name
 ariadne plate check                look at the plate now
+ariadne watch <picture...>         how much loose plastic the spaghetti check sees in saved pictures; 0 is none
 ariadne plates <0-10>              spare plates in the changer
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
 ariadne swapfrom <file>            print the swap moves found in the maker's self-test G-code
@@ -28,6 +30,8 @@ const cfg = loadConfig(loadEnv()), [cmd, sub, ...rest] = process.argv.slice(2);
 let plate; // read after the lock is held, so it is never out of date
 const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: (memory) => openHa(cfg, memory) });
 const PIC = /\.(jpe?g|png|bmp)$/i;
+
+const loose = async (detector, from) => detector.score(await decode(from, { box: watchBox(plate.setup.views.plate?.box), size: [SIZE, SIZE] }));
 
 async function doctor() {
   let bad = 0;
@@ -42,6 +46,7 @@ async function doctor() {
   await step('printer', async () => { must(cfg.printer.host && cfg.printer.serial && cfg.printer.accessCode, 'address, serial or access code not set'); const s = await new Printer(cfg.printer).status(); return `${s.state}, nozzle ${s.nozzleMm}, slots ${s.trays.map((t) => t.type || 'empty').join('/')}, position ${s.homed ? 'known' : 'not known'}`; });
   await step('plate camera', async () => { must(cfg.camera.url, 'address not set'); await decode(cfg.camera.url); });
   await step('plate check', async () => { must(plate.ready, 'not proven on real pictures yet'); const r = await plate.check(); return `${r.verdict} (${r.why})`; });
+  await step('spaghetti check', async () => { must(cfg.watch.dir, 'switched off'); must(cfg.camera.url, 'no camera'); return `sees ${(await loose(new Detector(cfg.watch.dir), cfg.camera.url)).toFixed(2)} right now, 0 is nothing loose`; });
   await step('plate changer', async () => {
     must(cfg.cycler.enabled, 'switched off'); must(existsSync(cfg.cycler.gcodeFile), 'swap file missing');
     const t = readFileSync(cfg.cycler.gcodeFile, 'utf8'), c = checkSwapGcode(t);
@@ -92,11 +97,18 @@ async function plateCommand() {
 async function main() {
   if (cmd === 'swapfrom') { try { process.stdout.write(extractSwap(readFileSync(sub, 'utf8'))); return 0; } catch (e) { console.log(e.message); return 1; } }
   if (cmd === 'swapfile') { const t = readFileSync(sub, 'utf8'), c = checkSwapGcode(t); console.log(c.ok ? `ok ${sha256(t)}` : c.errors.join('\n')); return c.ok ? 0 : 1; }
-  if (!['tick', 'doctor', 'plate', 'plates', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
+  if (!['tick', 'doctor', 'plate', 'plates', 'watch', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
   if (cmd === 'plate' && sub === 'snap') return await plateCommand(); // only reads the camera, so it never holds up a print
-  // A pass from the timer leaves when another one is running. A command typed by hand waits its turn.
+  if (cmd === 'watch') {
+    if (!cfg.watch.dir || !sub) throw new Error(sub ? 'the spaghetti check is switched off; run deploy/setup.sh watch' : 'usage: watch <picture...>');
+    plate = new PlateCheck(cfg);
+    const d = new Detector(cfg.watch.dir);
+    for (const f of [sub, ...rest]) console.log(`${(await loose(d, f)).toFixed(2)}  ${f}`);
+    return 0;
+  }
+  // A pass from the timer leaves when another one is running. A command typed by hand waits its turn, also behind a pass that is watching a print.
   let release = acquireLock(join(cfg.stateDir, 'lock'));
-  for (let i = 0; !release && cmd !== 'tick' && i < 180; i++) { await new Promise((ok) => setTimeout(ok, 500)); release = acquireLock(join(cfg.stateDir, 'lock')); }
+  for (let i = 0; !release && cmd !== 'tick' && i < 360; i++) { await new Promise((ok) => setTimeout(ok, 500)); release = acquireLock(join(cfg.stateDir, 'lock')); }
   if (!release) { log('already_running'); return cmd === 'tick' ? 0 : 1; }
   plate = new PlateCheck(cfg);
   try {

@@ -53,12 +53,21 @@ async function fakePrinter() {
 test('printer status over the real protocol', opt, async () => {
   const p = await fakePrinter();
   const s = await new Printer(cfg()).status(); p.end();
-  assert.deepEqual([s.state, s.idle, s.nozzleMm, s.homed, s.trays[0]], ['IDLE', true, 0.4, true, { slot: 1, type: 'PLA', color: '333333FF' }]);
+  assert.deepEqual([s.state, s.idle, s.nozzleMm, s.homed, s.trays[0]], ['IDLE', true, 0.4, true, { slot: 1, type: 'PLA', color: '333333FF', brand: '', left: -1 }]);
   assert.ok(p.got.every((m) => !m.print));
 });
 test('another certificate is refused before the code is sent; a wrong code is refused', opt, async () => {
   await assert.rejects(new Printer({ ...cfg(), serial: 'OTHER' }).status(), /certificate does not match/);
   await assert.rejects(new Printer({ ...cfg(), accessCode: 'nope' }).status(), /refused|closed/);
+});
+test('pause: only our own print, only while it prints', opt, async () => {
+  const c = await Mqtt.connect({ host: '127.0.0.1', port: MQTTS, username: 'bblp', password: CODE, clientId: 'pausing-printer', tlsCheck: () => {} }), got = [];
+  let state = 'RUNNING';
+  c.on('message', (_t, p) => { const m = JSON.parse(p); if (m.print) { got.push(m.print.command); state = 'PAUSE'; } c.publish(`device/${SERIAL}/report`, { print: { gcode_state: state, subtask_name: 'ours' } }); });
+  await c.subscribe(`device/${SERIAL}/request`);
+  assert.equal(await new Printer(cfg()).pause('other'), false); assert.deepEqual(got, []);
+  assert.equal(!!(await new Printer(cfg()).pause('ours')), true); assert.deepEqual(got, ['pause']);
+  assert.equal(await new Printer(cfg()).pause('ours'), false); assert.deepEqual(got, ['pause']); c.end();
 });
 test('upload and start: one file, one start command, right slot', opt, async () => {
   const files = {}, p = await fakePrinter(), srv = await ftpsServer(files);

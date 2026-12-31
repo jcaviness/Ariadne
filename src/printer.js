@@ -46,6 +46,16 @@ export class Printer {
     });
   }
 
+  // Only our own print, and only while it is printing. True once the printer itself says it is paused.
+  pause(title) {
+    return this.withMqtt(async ({ report, waitFor, send }) => {
+      if (!(await waitFor((r) => r.gcode_state && r.subtask_name !== undefined, 10000))) throw new Error('The printer sent no status');
+      if (report.subtask_name !== title || report.gcode_state !== 'RUNNING') return false;
+      await send('print', { command: 'pause', param: '' });
+      return waitFor((r) => r.gcode_state === 'PAUSE', 20000);
+    });
+  }
+
   // Upload, look at the printer once more, start, then wait until the printer itself reports this job. Never retried: a lost reply must
   // not start a second print. guard(status) names a reason not to start after all, or nothing.
   async startJob({ name, data, title, slot, tray = true, guard = () => null, onSent = () => {} }) {
@@ -70,7 +80,9 @@ export class Printer {
 const isIdle = (s) => s === 'IDLE' || s === 'FINISH' || s === 'FAILED';
 
 export function normalize(r) {
-  const trays = (r.ams?.ams?.[0]?.tray || []).map((t) => ({ slot: Number(t.id) + 1, type: t.tray_type || '', color: t.tray_color || '' }));
+  const trays = (r.ams?.ams?.[0]?.tray || []).map((t) => ({ slot: Number(t.id) + 1, type: t.tray_type || '', color: t.tray_color || '', brand: t.tray_sub_brands || '',
+    // Only a spool with the maker's own tag reports what is left on it.
+    left: /[1-9a-f]/i.test(t.tray_uuid || '') && Number(t.remain) >= 0 ? Number(t.remain) : -1 }));
   return {
     state: r.gcode_state, idle: isIdle(r.gcode_state), job: r.subtask_name || '',
     progress: Number(r.mc_percent ?? 0), remainingMin: Number(r.mc_remaining_time ?? 0),

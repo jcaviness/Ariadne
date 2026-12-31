@@ -50,6 +50,12 @@ jobs:
           test -z "$(comm -23 "$RUNNER_TEMP/before" "$RUNNER_TEMP/after")"
           while read -r u pid; do test "$(systemctl show -p MainPID --value "$u")" = "$pid" || { echo "$u restarted"; exit 1; }; done < "$RUNNER_TEMP/units"
       - run: deploy/setup.sh trial
+      - name: The spaghetti detector installs, and tells a drawn tangle from a plain picture
+        run: |
+          deploy/setup.sh watch; grep -q '^ARIADNE_WATCH_DIR=/' ~/.config/ariadne/ariadne.env
+          P="$RUNNER_TEMP/pictures"; mkdir -p "$P"; node tests/fixtures/strands.mjs "$P"
+          node bin/ariadne.js watch "$P/plain.ppm" "$P/mess.ppm" | tee "$P/out"
+          awk '/plain/{p=$1} /mess/{m=$1} END{exit !(p<0.1 && m>1)}' "$P/out"
       - name: The real sliced file uses the A1 mini's own moves and ends where a plate swap can start
         run: |
           G="$RUNNER_TEMP/top.gcode"; unzip -p "$(ls /tmp/tmp.*/jobs/Sliced/ZZ-TEST-TOP.gcode.3mf | head -1)" Metadata/plate_1.gcode > "$G"

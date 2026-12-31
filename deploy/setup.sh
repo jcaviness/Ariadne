@@ -7,6 +7,7 @@
 #   adopt     fill empty settings from an older Ariadne's settings, given on stdin; shows names, never values
 #   find      listen for the printer on this network and fill in its serial number and address; sends it nothing
 #   swap      take the plate swap moves out of the plate changer maker's own self-test G-code and check them
+#   watch     add the free detector that watches a running print for loose strands (about 500 MB, no account, no outside service)
 #   remove    take out what install added; programs, settings and job files stay
 set -euo pipefail
 umask 077
@@ -15,6 +16,9 @@ ORCA_VERSION=v2.5.5
 ORCA_FILE=OrcaSlicer_Linux_AppImage_Ubuntu2404_V2.5.5.AppImage
 ORCA_SHA256=9b54233d2d9bea7f670a5a80db4b4c27c8368e9f07950832caf476ea811586d6
 ORCA_COMMIT=3c88cf761ea11187b6b7fb48b2e0dd85ddf8a49a
+
+WATCH_MODEL=https://github.com/TheSpaghettiDetective/obico-server/releases/download/ml-models-2026-11-23/model-weights-5a6b1be1fa.onnx
+WATCH_SHA256=0a6ebd8e30dbf6a450c50f9c0a5406f04ba7eb1c99fd5996e888c78bb383b9aa
 
 SRC=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 CONF=${XDG_CONFIG_HOME:-$HOME/.config}/ariadne
@@ -220,6 +224,22 @@ swap() { # the changer stays switched off; ARIADNE_CYCLER_ENABLED is a separate 
   say "done     swap moves saved and checked: $(grep -c . "$out") lines, fingerprint ${r#ok }"
 }
 
+watch() { # in its own folder; a second run only adds what is missing
+  [ -f "$ENVF" ] || die "run install first"
+  have npm || die "npm is needed first; it comes with Node"
+  [ "$(uname -m)" = x86_64 ] || die "the detector's library is only tried on x86_64"
+  local d=$HOME/.local/opt/ariadne-watch; mkdir -p "$d"
+  cp "$SRC/deploy/watch/package.json" "$SRC/deploy/watch/package-lock.json" "$d/"
+  (cd "$d" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error) # each package is checked against the lock file
+  if ! echo "$WATCH_SHA256  $d/model.onnx" | sha256sum -c --quiet 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$d/model.new" "$WATCH_MODEL"
+    echo "$WATCH_SHA256  $d/model.new" | sha256sum -c --quiet || die "the detector download is not the expected file; it was not used ($d/model.new)"
+    mv "$d/model.new" "$d/model.onnx"
+  fi
+  echo "$d" | set_env ARIADNE_WATCH_DIR
+  say "done     running prints are watched from the next pass on. To stop that, empty ARIADNE_WATCH_DIR in $ENVF"
+}
+
 remove() {
   systemctl --user disable --now ariadne-watcher.timer 2>/dev/null || true
   local f; for f in service timer; do [ ! -f "$UNITS/ariadne-watcher.$f" ] || unlink "$UNITS/ariadne-watcher.$f"; done
@@ -228,6 +248,6 @@ remove() {
 }
 
 case ${1:-check} in
-  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; adopt) adopt ;; find) find_printer "${2:-}" ;; swap) swap "${2:-}" ;; remove) remove ;;
-  *) die "use check, install, trial, connect, adopt, find, swap or remove" ;;
+  check) check ;; install) install_all ;; trial) trial ;; connect) connect "${2:-}" ;; adopt) adopt ;; find) find_printer "${2:-}" ;; swap) swap "${2:-}" ;; watch) watch ;; remove) remove ;;
+  *) die "use check, install, trial, connect, adopt, find, swap, watch or remove" ;;
 esac

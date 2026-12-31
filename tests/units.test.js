@@ -11,10 +11,13 @@ import { readZip, writeZip } from '../src/zip.js';
 import { inspectSliced, checkSwapGcode, extractSwap } from '../src/gcode3mf.js';
 import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
 import { parseNotice, apply, listen, neighbours, look } from '../deploy/find.mjs';
-import { buildSettings, flattenProfile, toStl } from '../src/slicer.js';
+import { buildSettings, flattenProfile, toStl, usable } from '../src/slicer.js';
 import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { discovery } from '../src/ha.js';
+import { look as watchLook, total, watchBox, RULE } from '../src/watch.js';
+import { colorName } from '../src/status.js';
+import { normalize } from '../src/printer.js';
 import { tmp, config, JOB } from './helpers.js';
 
 // A cube as STL text. Options break it in one way each.
@@ -37,10 +40,10 @@ test('mesh checks', () => {
 
 test('job files are checked', () => {
   assert.equal(parseJob(JSON.stringify(JOB)).ok, true);
-  for (const bad of [{ job_id: '../x' }, { source_file: '../a.stl' }, { source_file: 'a.exe' }, { mode: 'now' }, { filament: {} }, { ams_lite: { target_slot: 9 } }, { layer_height_mm: 2 }, { infill_pct: 200 }]) assert.equal(parseJob(JSON.stringify({ ...JOB, ...bad })).ok, false, JSON.stringify(bad));
+  for (const bad of [{ job_id: '../x' }, { source_file: '../a.stl' }, { source_file: 'a.exe' }, { mode: 'now' }, { filament: {} }, { ams_lite: { target_slot: 9 } }, { layer_height_mm: 2 }, { infill_pct: 200 }, { replaces: '../x' }, { supports: 'yes' }, { brim: 5 }]) assert.equal(parseJob(JSON.stringify({ ...JOB, ...bad })).ok, false, JSON.stringify(bad));
   assert.equal(parseJob('{').ok, false); assert.equal(parseJob('null').ok, false);
-  const guide = readFileSync(new URL('../AGENTS.md', import.meta.url), 'utf8').match(/```json\n([\s\S]*?)```/)[1];
-  assert.deepEqual(parseJob(guide).errors, undefined, 'the job file shown in AGENTS.md must be one Ariadne accepts');
+  const guide = readFileSync(new URL('../PRINTING.md', import.meta.url), 'utf8').match(/```json\n([\s\S]*?)```/)[1];
+  assert.deepEqual(parseJob(guide).errors, undefined, 'the job file shown in PRINTING.md must be one Ariadne accepts');
 });
 
 test('zip files round-trip and a cut file is refused', () => {
@@ -115,7 +118,7 @@ test('folders: local, and Drive through a stand-in rclone with a real Google Doc
 test('nothing private is a default, and live needs everything', () => {
   const c = loadConfig({}); assert.equal(c.mode, 'dry_run'); assert.equal(c.cycler.enabled, false);
   assert.equal([c.printer.host, c.printer.serial, c.printer.accessCode, c.camera.url, c.mqtt.host].join(''), '');
-  assert.equal(liveProblems(c, { visionReady: false }).length, 3);
+  assert.deepEqual(liveProblems(c, { visionReady: false }).filter((x) => /failed print/.test(x)).length, 1); assert.equal(liveProblems(c, { visionReady: false }).length, 4);
   assert.throws(() => loadConfig({ ARIADNE_MODE: 'yolo' }));
 });
 
@@ -198,4 +201,28 @@ test('find reads the printer\'s own notice, fills the serial number and follows 
   assert.equal(near.length, 253); assert.ok(near.includes('10.0.0.254')); assert.ok(!near.includes('10.0.0.9'));
   assert.deepEqual(neighbours(routes, nets('198.51.100.4')), []); // never outside a home network
   assert.deepEqual(await look(['127.0.0.1'], 1), []);
+});
+
+test('only plain PLA and PETG can be used, and colors get everyday names', () => {
+  for (const t of ['PLA', 'PETG', 'PLA Matte', 'pla']) assert.equal(usable(t), true, t);
+  for (const t of ['PLA-CF', 'PLA-S', 'PETG-CF', 'PLAX', 'ABS', '', undefined]) assert.equal(usable(t), false, String(t));
+  assert.equal(colorName('FFFFFFFF'), 'white (#FFFFFF)'); assert.equal(colorName('0A2CA5FF'), 'blue (#0A2CA5)'); assert.equal(colorName('00000000'), 'clear'); assert.equal(colorName(''), 'color not known');
+});
+test('what is left on a spool counts only when the spool says so itself', () => {
+  const tray = (o) => normalize({ gcode_state: 'IDLE', ams: { ams: [{ tray: [{ id: '0', tray_type: 'PLA', ...o }] }] } }).trays[0].left;
+  assert.equal(tray({ tray_uuid: '0'.repeat(32), remain: 0 }), -1); assert.equal(tray({ remain: 50 }), -1); assert.equal(tray({ tray_uuid: 'AB12', remain: 62 }), 62); assert.equal(tray({ tray_uuid: 'AB12', remain: -1 }), -1);
+});
+test('overlapping finds count once, faint ones not at all', () => {
+  const a = [0.1, 0.1, 0.4, 0.4], b = [0.12, 0.1, 0.42, 0.4], c = [0.6, 0.6, 0.9, 0.9];
+  assert.equal(+total([...a, ...b, ...c, ...c], [0.5, 0.6, 0.3, 0.05]).toFixed(2), 0.9); assert.equal(total([], []), 0);
+  assert.equal(watchBox(undefined), undefined); assert.deepEqual(watchBox([0.2, 0.05, 0.5]), [0.2, 0, 0.5]);
+});
+test('the watch waits for a steady sign, and what this camera always sees is no sign', () => {
+  const run = (m, title, levels) => levels.map((p) => watchLook(m, title, p)), n = (k, p) => Array(k).fill(p);
+  assert.ok(run({}, 'a', n(300, 0.1)).every((x) => x === 'fine'));
+  assert.ok(run({}, 'a', [...n(100, 0), 3, ...n(20, 0)]).every((x) => x !== 'pause'), 'one odd picture');
+  const some = {}; run(some, 'a', n(200, 0)); const few = run(some, 'a', n(30, 0.7)); assert.equal(few.at(-1), 'warn'); assert.ok(!few.includes('pause'), 'a few strands warn only');
+  const m = {}; run(m, 'a', n(200, 0)); const mess = run(m, 'a', n(15, 2.5)); assert.equal(mess[0], 'fine'); assert.equal(mess.at(-1), 'pause');
+  const lamp = {}; run(lamp, 'a', n(2000, 0.9)); assert.ok(run(lamp, 'b', n(300, 0.9)).every((x) => x === 'fine'), 'something in view that looks like strands');
+  assert.ok(run({}, 'a', n(RULE.settle - 1, 5)).every((x) => x === 'fine'));
 });

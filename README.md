@@ -1,19 +1,20 @@
 # Ariadne
 
-Prints jobs on a Bambu Lab A1 mini by itself. A job lands in a Drive folder, gets checked and sliced, and prints once a camera shows the plate is clear. If the plate is not clear, the PlateCycler C1M swaps it and the job prints on the new one.
+Prints jobs on a Bambu Lab A1 mini by itself. A job lands in a Drive folder, gets checked and sliced, and prints once a camera shows the plate is clear. If the plate is not clear, the PlateCycler C1M swaps it and the job prints on the new one. While a job prints, a detector on the same machine watches for loose strands and pauses a print that is going wrong.
 
-No cloud printing, no outside AI and no npm packages. It needs Node 20+, `ffmpeg`, `openscad`, `rclone` and OrcaSlicer.
+No cloud printing and no outside AI. It needs Node 20+, `ffmpeg`, `openscad`, `rclone` and OrcaSlicer, and no npm package but the one that runs the detector.
 
-How to send a part, and how to work on the code, is in `AGENTS.md`.
+How to get a part printed is in `PRINTING.md`, how to work on the code in `AGENTS.md`.
 
 ## What happens on each pass
 
 A systemd timer runs `ariadne tick` every two minutes.
 
-1. Follow the print or plate swap already under way.
+1. Follow the print or plate swap already under way, and watch a running print for about a minute and a half.
 2. Read new jobs from `Inbox`, check them, slice them, and save the result in `Sliced`.
 3. Check the printer: idle, no errors, bed cool, right nozzle, right filament in the slot.
 4. Look at the plate with the camera.
+5. Bring `STATUS.txt` in the print folder up to date: what is loaded, plates left, and how each job is doing.
 
 | Plate looks | What Ariadne does |
 | --- | --- |
@@ -28,6 +29,21 @@ A job that arrives while Ariadne is in test mode stays a test. To print it after
 
 A start command is sent once. If the reply is lost, Ariadne watches what the printer does and never sends it again.
 
+A job whose filament is not loaded lets the others go first. A refused job, or one that waits for filament, is left to whoever sent it for 20 minutes; after that it goes to the phone as well. Everything else that needs a person goes there at once.
+
+### What it does about a failing print
+
+Live printing needs the detector; without it nothing prints. It is the trained model that the [Obico](https://github.com/TheSpaghettiDetective/obico-server) project gives away, run on this machine's processor: no account, no graphics card, no outside service. Every pass it looks at ten camera pictures and compares them with what this camera usually sees.
+
+| It sees | What Ariadne does |
+| --- | --- |
+| what looks like some loose strands | sends an alert, the print goes on |
+| a lot of them | pauses the print, once, and sends an alert |
+| a lot of them right to the end, and the pause did not take | counts the print as failed and stops: no swap, no next job |
+| nothing, because the camera or detector is down | says that this print is not being watched, the print goes on |
+
+While a print is paused nothing else is sent, no swap and no next job. Resume it on the printer to go on, or stop it there: then Ariadne stops too until someone clears up and presses Resume. The detector knows strands. A part that comes loose and stays in one piece, or a poor surface, it does not see.
+
 ## Set up
 
 Needs a Linux server with Node 20 or newer and git. Everything goes in your own home folder: no root, and no package on the machine is added or updated.
@@ -37,6 +53,7 @@ git clone https://github.com/jcaviness/Ariadne ~/ariadne && cd ~/ariadne
 deploy/setup.sh check      # looks, changes nothing
 deploy/setup.sh install    # missing programs, OrcaSlicer, and the timer in test mode on ~/ariadne-jobs
 deploy/setup.sh trial      # slices the test top with the real slicer, sends nothing
+deploy/setup.sh watch      # the detector for failing prints, about 500 MB
 ```
 
 Type the logins yourself, in a terminal on the server. Codes and passwords stay hidden and go only into `~/.config/ariadne/ariadne.env`:
@@ -77,13 +94,17 @@ The printer, plate and picture entities create themselves over MQTT on the first
 
 Pictures from the printer's own camera, with names starting `printer`, can be added the same way as a second view.
 
+### Try the detector on your own camera
+
+`ariadne doctor` shows what it sees now. `ariadne watch <picture...>` scores saved pictures: 0 is nothing loose, and the levels in `src/watch.js` start to matter at about 0.4. Put a handful of loose filament strands on the plate, take pictures with `ariadne plate snap`, and see that they score well above the empty plate. Until that has been seen, the detector is known to work on other people's cameras, not on yours.
+
 ### Turn on the plate changer
 
 Chitu's free self-test for the A1 mini repeats the swap moves. Save its G-code on the server and run `deploy/setup.sh swap <file>`: it takes the moves out, refuses anything that heats, homes or leaves the printer's range, and saves the fingerprint. Watch the first swap in person. Then set `ARIADNE_CYCLER_ENABLED=true` and `ariadne plates <number>`.
 
 ## Not built
 
-Nothing watches for a failed print while it runs. The printer's own detection still applies.
+Nothing puts plates back in the changer or loads filament. When the spare plates run out, jobs wait and say so.
 
 ## Tests
 

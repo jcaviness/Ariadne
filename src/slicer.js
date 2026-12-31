@@ -9,10 +9,10 @@ const PROFILES = {
   A1M_0_4_PETG: { machine: 'Bambu Lab A1 mini 0.4 nozzle', process: '0.20mm Standard @BBL A1M', filament: 'Generic PETG @BBL A1M' },
 };
 
+// Plain PLA and PETG only. Filled kinds such as PLA-CF wear out the standard nozzle, and support material is not for parts.
+export const usable = (type) => /^(PLA|PETG)(?![A-Z0-9-])/i.test(type || '');
 export function pickProfile(job) {
-  const type = job.filament.type.toUpperCase();
-  if (type.startsWith('PLA')) return PROFILES.A1M_0_4_PLA;
-  if (type.startsWith('PETG')) return PROFILES.A1M_0_4_PETG;
+  if (usable(job.filament.type)) return /^PLA/i.test(job.filament.type) ? PROFILES.A1M_0_4_PLA : PROFILES.A1M_0_4_PETG;
   throw new Error(`no print settings for ${job.filament.type}`);
 }
 

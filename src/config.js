@@ -33,6 +33,8 @@ export function loadConfig(env = process.env) {
       urlPrefix: env.ARIADNE_PRINTER_URL_PREFIX || 'file:///sdcard/',
     },
     camera: { url: env.ARIADNE_CAMERA_URL || '', samples: num(env.ARIADNE_CAMERA_SAMPLES, 3), gapMs: num(env.ARIADNE_CAMERA_GAP_MS, 1500) },
+    // Empty: prints are not watched. Set by deploy/setup.sh watch.
+    watch: { dir: env.ARIADNE_WATCH_DIR || '', looks: num(env.ARIADNE_WATCH_LOOKS, 10), gapMs: num(env.ARIADNE_WATCH_GAP_MS, 8000) },
     cycler: {
       enabled: bool(env.ARIADNE_CYCLER_ENABLED, false),
       gcodeFile: env.ARIADNE_CYCLER_GCODE || '',
@@ -60,6 +62,7 @@ export function liveProblems(cfg, { visionReady }) {
   const p = [];
   if (!cfg.printer.host || !cfg.printer.serial || !cfg.printer.accessCode) p.push('printer address, serial or access code is missing');
   if (!cfg.camera.url) p.push('plate camera address is missing');
+  if (!cfg.watch.dir) p.push('nothing watches for a failed print yet; run deploy/setup.sh watch');
   if (!visionReady) p.push('plate check has not been proven on real pictures');
   return p;
 }

@@ -23,13 +23,13 @@ export function frameFor(corners, box) {
 }
 const cropFilter = (box) => (box && box[2] < 1 ? `crop=iw*${box[2]}:ih*${box[2]}:iw*${box[0]}:ih*${box[1]},` : '');
 
-export async function decode(input, { timeoutMs = 20000, box } = {}) {
+export async function decode(input, { timeoutMs = 20000, box, size: [w, h] = [W, H] } = {}) {
   const isUrl = typeof input === 'string' && /^rtsps?:/.test(input);
   const args = ['-nostdin', '-v', 'error', ...(isUrl ? ['-rtsp_transport', 'tcp'] : []), '-i', typeof input === 'string' ? input : 'pipe:0',
-    '-frames:v', '1', '-vf', `${cropFilter(box)}scale=${W}:${H}:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'];
+    '-frames:v', '1', '-vf', `${cropFilter(box)}scale=${w}:${h}:flags=area`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'];
   const r = await run('ffmpeg', typeof input === 'string' ? args : args.filter((a) => a !== '-nostdin'), { timeoutMs, input: typeof input === 'string' ? undefined : input });
   // ffmpeg's own message can repeat the camera address with its password, so it is never passed on.
-  if (r.code !== 0 || r.stdout.length !== PX) throw new Error('no picture from the camera');
+  if (r.code !== 0 || r.stdout.length !== w * h * 3) throw new Error('no picture from the camera');
   return r.stdout;
 }
 
