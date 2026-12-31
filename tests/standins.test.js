@@ -138,7 +138,7 @@ async function camera(user, pass) {
       const a = (k) => new RegExp(`${k}="([^"]*)"`).exec(msg)?.[1];
       if (verb === 'OPTIONS') say('200 OK', 'Public: DESCRIBE, SETUP, PLAY, TEARDOWN\r\n');
       else if (a('response') !== md5(`${md5(`${user}:cam:${pass}`)}:n1:${md5(`${verb}:${a('uri')}`)}`)) { seen.denied++; say('401 Unauthorized', 'WWW-Authenticate: Digest realm="cam", nonce="n1"\r\n'); }
-      else if (verb === 'DESCRIBE') { seen.args = execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8' }).split('\n').filter((l) => l.startsWith('ffmpeg')).join('\n'); say('200 OK', `Content-Base: ${uri}/\r\nContent-Type: application/sdp\r\n`, text); }
+      else if (verb === 'DESCRIBE') { seen.args = execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8' }).split('\n').filter((l) => /^\S*ffmpeg /.test(l)).join('\n'); say('200 OK', `Content-Base: ${uri}/\r\nContent-Type: application/sdp\r\n`, text); }
       else if (verb === 'SETUP') { seen.tcp = /interleaved/.test(msg); say('200 OK', 'Session: 1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n'); }
       else { say('200 OK', 'Session: 1\r\n'); if (verb === 'PLAY') clients.add(s); }
     } });
