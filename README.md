@@ -70,6 +70,8 @@ A job names the type and, if it matters, a color. The slot is Ariadne's choice (
 
 When a slot runs out, does not feed or gets stuck, the printer pauses and an alert goes out. After five minutes without anyone stepping in, Ariadne stops that print, drops its plate and starts it over from another slot that fits, three times at most. The bad slot is left out until another spool is in it or someone presses Resume. With no other slot that fits, the print stays paused. This has not happened on the real printer yet.
 
+Any other pause is left alone, and the alert names the code the printer gives. Code 1200-8015 means the filament is stuck or broken in the print head: another slot cannot help, and someone has to clear it. This one did happen on the real printer.
+
 ### Prints that need several plates
 
 Each plate is a job of its own, and `set` in the job files ties them together (`src/sets.js`). A set starts once all its plates are accepted, and prints in order from one color.

@@ -125,6 +125,13 @@ const isIdle = (s) => s === 'IDLE' || s === 'FINISH' || s === 'FAILED';
 // filament (cut, stuck or broken in the print head) needs a person.
 const FEED = { 0x8005: 'did not feed', 0x8006: 'did not feed', 0x8010: 'is stuck', 0x8011: 'ran out' };
 const feeder = (code) => [0x07, 0x12].includes(code >>> 24);
+// What to tell a person when the printer paused by itself: the fault it names, never only "paused".
+const HEAD = { 0x8015: 'its filament is stuck or broken in the print head, and another slot cannot help. Someone has to clear it by hand' };
+export function pauseText(error) {
+  if (!error) return 'The printer is paused.';
+  const hex = (error >>> 0).toString(16).toUpperCase().padStart(8, '0'), head = feeder(error) && HEAD[error & 0xffff];
+  return `The printer paused itself: ${head || 'it reports a fault'} (code ${hex.slice(0, 4)}-${hex.slice(4)}).`;
+}
 // A warning about one slot of the first filament changer names it in the third byte: 0x20 is slot 1.
 const slotOf = (h) => { const part = (h.attr >>> 8) & 0xff; return feeder(h.attr) && !((h.attr >>> 16) & 0xff) && part >= 0x20 && part <= 0x23 ? part - 0x1f : 0; };
 

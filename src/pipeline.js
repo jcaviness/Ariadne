@@ -13,6 +13,7 @@ import { statusText } from './status.js';
 import { pickSlot, spool, colorName } from './filament.js';
 import { plates, setIds, setView, clash, queue } from './sets.js';
 import { FIND, swapSteps, pushSteps } from './moves.js';
+import { pauseText } from './printer.js';
 
 const GUIDE = new URL('../PRINTING.md', import.meta.url);
 // A job that is refused, or asks for filament that is not there, is for its sender to put right. The phone hears of it only after this long.
@@ -197,7 +198,7 @@ export class Pipeline {
       if (status.state !== 'PAUSE') delete a.feed;
       if (status.progress >= 100) { a.over ||= this.now(); if (a.swap && this.now() - a.over > SWAP_LATE) this.alert(`Print ${a.jobId} has ended, but its plate swap has not. Nothing else starts until the printer says it is done.`); }
       const seen = this.state.watch.title === a.title && this.state.watch.paused;
-      if (status.state === 'PAUSE') { if (!(seen ? await this.giveUp(a) : await this.refeed(a, status))) this.alert(seen ? PAUSED : a.feed?.text || 'The printer is paused.'); }
+      if (status.state === 'PAUSE') { if (!(seen ? await this.giveUp(a) : await this.refeed(a, status))) this.alert(seen ? PAUSED : a.feed?.text || pauseText(status.error)); }
       else if (status.state === 'RUNNING' && a.swap && status.progress >= 100) await this.rest(a, status);
       else if (status.state === 'RUNNING') { if (seen) { a.kept = true; delete a.stopping; } await this.watch(a, status); }
       return;

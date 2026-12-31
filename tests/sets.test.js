@@ -136,6 +136,12 @@ test('no other slot will do, or someone put it right: the print is left alone', 
   const n = rig({ status: { trays: SLOTS } }); await n.tick(); trouble(n, { feed: 'ran out' }); await n.tick(); await n.tick(20); assert.equal(n.stops, 0, 'the job named its slot');
   const h = rig({ status: { trays: SLOTS }, job: open }); await h.tick(); h.now.state = 'PAUSE'; await h.tick(); t = await h.tick(20); assert.equal(h.stops, 0); assert.match(t.state.alert, /The printer is paused/);
 });
+test('a pause says what the printer reports, and is left alone', async () => {
+  for (const [error, text] of [[0x12008015, /stuck or broken in the print head.*by hand \(code 1200-8015\)/], [0x03008015, /reports a fault \(code 0300-8015\)/], [0, /^The printer is paused\.$/]]) {
+    const r = rig({ status: { trays: SLOTS }, job: open }); await r.tick(); Object.assign(r.now, { state: 'PAUSE', error }); await r.tick(); const t = await r.tick(20);
+    assert.match(t.state.alert, text); assert.equal(r.stops, 0); assert.equal(r.starts.length, 1);
+  }
+});
 test('a slot in trouble counts again with another spool, or on Resume', async () => {
   const r = rig({ status: { trays: SLOTS } }); const p = r.make(); p.state.bad = { 1: { why: 'ran out', spool: `PLA|${BLUE}|` } }; p.save(); await r.tick(); assert.match(r.line(JOB.job_id), /slot 1 ran out/); assert.deepEqual(r.starts, []);
   r.make().resume(); await r.tick(); assert.equal(r.starts.length, 1);
