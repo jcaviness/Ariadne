@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 // Shadow-mode Gemini Decision 2 evaluator for Bambu Lab A1 mini printer-bed snapshots.
-// Free-tier only (zero paid-key fallback), bed camera only (Tapo C210 A101/A102 framing the bed),
+// Free-tier only (zero paid-key fallback), bed camera only (Tapo C210 A102 framing the bed),
 // full unclipped [0, 1] probabilities, and safe unknown fallback on HTTP 429 / error / timeout.
 
 export const DECISION_MODEL = 'gemini-decision-2';
@@ -40,25 +40,45 @@ export const DEFAULT_THRESHOLDS = {
   minConfidence: 0.75,
 };
 
-// Multimodal preview inputs are not zero-data-retention (cached up to 24h in memory).
-// Only Tapo C210 printer-bed snapshots (A101 / A102 framing the Bambu bed) may ever be sent.
+// Multimodal preview inputs are not zero-data-retention (cached up to 24h in memory; free tier may be used to improve Google products).
+// Only Tapo C210 A102 printer-bed snapshots (framing the Bambu bed) may ever be sent.
+// A101 (whole workshop) and all non-bed/home cameras are explicitly excluded.
 const ALLOWED_CAMERA_RE =
-  /^(tapo[-_]?c210([-_]?(bed|plate|a10[12]))?|a10[12]([-_]?(bed|plate))?|bed([-_]?cam(era)?)?|plate([-_]?cam(era)?)?)$/i;
+  /^(tapo[-_]?c210([-_]?(bed|plate|a102))?|a102([-_]?(bed|plate))?|bed([-_]?cam(era)?)?|plate([-_]?cam(era)?)?)$/i;
 const BLOCKED_CAMERA_RE =
-  /(living|bedroom|master|kids|child|guest|nursery|kitchen|family|den|patio|driveway|entrance|front[-_ ]?door|porch|yard|hallway|wyze|indoor[-_ ]?home)/i;
+  /(a101|workshop|living|bedroom|master|kids|child|guest|nursery|kitchen|family|den|patio|driveway|entrance|front[-_ ]?door|porch|yard|hallway|wyze|indoor[-_ ]?home)/i;
 
-export function isAllowedBedCamera(cameraId, sourceHint = '') {
+// Strip credentials (user:pass@) from camera URLs before inspecting host/path so logins are never matched or logged.
+export function stripUrlCredentials(rawUrl = '') {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    u.username = '';
+    u.password = '';
+    return `${u.hostname}${u.pathname}${u.search}`;
+  } catch {
+    return s.replace(/^[a-z][a-z0-9+.-]*:\/\/[^@/]*@/i, '').replace(/[?#].*$/, '');
+  }
+}
+
+export function isAllowedBedCamera(cameraId, sourceHint = '', expectedHost = '') {
   const id = String(cameraId || '').trim();
-  const hint = String(sourceHint || '').trim();
+  const sanitizedHint = stripUrlCredentials(sourceHint);
   if (!id || !ALLOWED_CAMERA_RE.test(id)) return false;
-  if (BLOCKED_CAMERA_RE.test(id) || (hint && BLOCKED_CAMERA_RE.test(hint))) return false;
+  if (BLOCKED_CAMERA_RE.test(id)) return false;
+  if (sanitizedHint && BLOCKED_CAMERA_RE.test(sanitizedHint)) return false;
+  if (expectedHost) {
+    const want = String(expectedHost).trim().toLowerCase();
+    if (!sanitizedHint || !sanitizedHint.toLowerCase().includes(want)) return false;
+  }
   return true;
 }
 
-export function assertBedCameraSource(cameraId, sourceHint = '') {
-  if (!isAllowedBedCamera(cameraId, sourceHint)) {
+export function assertBedCameraSource(cameraId, sourceHint = '', expectedHost = '') {
+  if (!isAllowedBedCamera(cameraId, sourceHint, expectedHost)) {
     throw new Error(
-      'blocked_non_bed_camera_source: Decision 2 only accepts Tapo C210 printer-bed snapshots (A101/A102 framing the Bambu bed)',
+      'blocked_non_bed_camera_source: Decision 2 only accepts Tapo C210 A102 printer-bed snapshots (framing the Bambu bed)',
     );
   }
 }
@@ -324,9 +344,24 @@ export class DecisionEvaluator {
     }
   }
 
+  canCall({ force = false, allowDisabled = false } = {}) {
+    const c = this.cfg;
+    if (!c.enabled && !force && !allowDisabled) {
+      return { ok: false, skipped: true, reason: 'decision_shadow_disabled' };
+    }
+    const tNow = this.now();
+    if (!force && this.cooldownUntil > tNow) {
+      return { ok: false, skipped: false, status: 429, reason: 'http_429_cooldown' };
+    }
+    if (!force && c.minIntervalMs > 0 && this.lastCallAt && tNow - this.lastCallAt < c.minIntervalMs) {
+      return { ok: false, skipped: true, reason: 'throttled' };
+    }
+    return { ok: true, reason: null };
+  }
+
   async evaluate(
     imageBuffer,
-    { mimeType = 'image/jpeg', cameraId, sourceHint = '', stage = 'manual', jobId = null, deterministic = null, force = false } = {},
+    { mimeType = 'image/jpeg', cameraId, sourceHint = '', expectedHost, stage = 'manual', jobId = null, deterministic = null, plateCrop = null, force = false, allowDisabled = false } = {},
   ) {
     const c = this.cfg;
     const finish = (out) => {
@@ -336,6 +371,7 @@ export class DecisionEvaluator {
         stage,
         job: jobId,
         deterministic,
+        plate_crop: plateCrop || null,
         verdict: out.verdict,
         failure: out.failure || null,
         scores: out.scores || null,
@@ -347,12 +383,23 @@ export class DecisionEvaluator {
       return out;
     };
 
-    if (!c.enabled && !force) {
-      return { verdict: 'unknown', fallback: true, skipped: true, shadow: true, reason: 'decision_shadow_disabled' };
+    const gate = this.canCall({ force, allowDisabled });
+    if (!gate.ok) {
+      if (gate.status === 429) {
+        return finish({
+          verdict: 'unknown',
+          fallback: true,
+          shadow: true,
+          status: 429,
+          reason: gate.reason,
+        });
+      }
+      return { verdict: 'unknown', fallback: true, skipped: !!gate.skipped, shadow: true, reason: gate.reason };
     }
 
     const cam = cameraId !== undefined ? cameraId : c.cameraId;
-    if (!isAllowedBedCamera(cam, sourceHint)) {
+    const host = expectedHost !== undefined ? expectedHost : (c.cameraHost || '');
+    if (!isAllowedBedCamera(cam, sourceHint, host)) {
       return finish({
         verdict: 'unknown',
         fallback: true,
@@ -374,18 +421,6 @@ export class DecisionEvaluator {
     }
 
     const tNow = this.now();
-    if (!force && this.cooldownUntil > tNow) {
-      return finish({
-        verdict: 'unknown',
-        fallback: true,
-        shadow: true,
-        status: 429,
-        reason: 'http_429_cooldown',
-      });
-    }
-    if (!force && c.minIntervalMs > 0 && this.lastCallAt && tNow - this.lastCallAt < c.minIntervalMs) {
-      return { verdict: 'unknown', fallback: true, skipped: true, shadow: true, reason: 'throttled' };
-    }
 
     let payload;
     try {

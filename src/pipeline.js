@@ -43,6 +43,7 @@ const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
 export class Pipeline {
   constructor(cfg, { store, printer, plate, ha = null, prepareJob = prepare, now = Date.now, detector = cfg.watch.dir ? new Detector(cfg.watch.dir) : null, decision = cfg.decision?.enabled ? new DecisionEvaluator(cfg, { now }) : null, shadowSnap = null, frame = decode, watchReady = () => watchProven(cfg, plate.setup?.views.plate?.box) }) {
     Object.assign(this, { cfg, store, printer, plate, ha, prepareJob, now, detector, decision, shadowSnap, frame, watchReady });
+    this._shadowTasks = [];
     this.path = join(cfg.stateDir, 'state.json');
     let damaged = false;
     this.state = { ...structuredClone(EMPTY), ...readJson(this.path, {}, () => { damaged = true; }) };
@@ -398,19 +399,44 @@ export class Pipeline {
     this.say('strands', { scores: scores.map((v) => +v.toFixed(2)) });
     return strands(this.state.watch, scores);
   }
-  // Log-only shadow evaluation with Gemini Decision 2. Never alters any deterministic verdict, pause, stop, swap or hold.
-  async shadow(stage, { job = null, deterministic = null, force = false } = {}) {
+  // Log-only shadow evaluation with Gemini Decision 2. Never alters or delays any deterministic verdict, pause, stop, swap or hold.
+  queueShadow(stage, opts = {}) {
+    const task = this.shadow(stage, opts).catch(() => null);
+    this._shadowTasks.push(task);
+    task.finally(() => {
+      const idx = this._shadowTasks.indexOf(task);
+      if (idx >= 0) this._shadowTasks.splice(idx, 1);
+    });
+    return task;
+  }
+
+  async flushShadow() {
+    if (!this._shadowTasks.length) return;
+    await Promise.allSettled([...this._shadowTasks]);
+  }
+
+  async shadow(stage, { job = null, deterministic = null, imageBuffer = null, plateCrop = null, force = false } = {}) {
     if (!this.decision || !this.cfg.decision?.enabled) return null;
     try {
-      const jpg = await (this.shadowSnap ? this.shadowSnap() : this.plate.jpeg?.());
+      // Check throttle/cooldown/enabled BEFORE touching any camera snapshot.
+      const gate = typeof this.decision.canCall === 'function' ? this.decision.canCall({ force }) : { ok: true };
+      if (!gate.ok) return null;
+
+      // Reuse the frame already judged by the local check whenever available; never grab a second unnecessary photo.
+      const crop = plateCrop || this.plate?.setup?.views?.plate?.box || null;
+      const jpg = Buffer.isBuffer(imageBuffer) && imageBuffer.length
+        ? imageBuffer
+        : (this.shadowSnap ? await this.shadowSnap() : null);
       if (!Buffer.isBuffer(jpg) || !jpg.length) {
-        this.say('decision_shadow', { stage, job, deterministic, verdict: 'unknown', fallback: true, reason: 'no_bed_snapshot' });
+        this.say('decision_shadow', { stage, job, deterministic, verdict: 'unknown', fallback: true, reason: 'no_reused_bed_frame' });
         return null;
       }
       const r = await this.decision.evaluate(jpg, {
         mimeType: 'image/jpeg',
         cameraId: this.cfg.decision.cameraId,
         sourceHint: this.cfg.camera?.url || '',
+        expectedHost: this.cfg.decision.cameraHost || '',
+        plateCrop: crop,
         stage,
         jobId: job,
         deterministic,
@@ -445,7 +471,8 @@ export class Pipeline {
     if (w.title === a.title && w.last === 'pause' && !w.paused) return { bad: 'the camera saw loose strands while it printed' };
     const plate = await this.plate.check({ useLastPrint: false });
     this.say('end_check', { job: a.jobId, verdict: plate.verdict, why: plate.why });
-    await this.shadow('end_check', { job: a.jobId, deterministic: plate.verdict });
+    // Never delay the warm swap path on optional shadow checks.
+    void this.queueShadow('end_check', { job: a.jobId, deterministic: plate.verdict, imageBuffer: plate.frame || plate.jpeg || null });
     // Not sure is not the same as printed.
     if (plate.verdict !== 'clear' && plate.verdict !== 'occupied') return { unsure: plate.why };
     return plate.verdict === 'clear' ? { bad: 'the plate looks empty, so the part is not where it was printed', empty: true } : {};
@@ -469,14 +496,21 @@ export class Pipeline {
     if (!got) { this.alert(`This print is not being watched: ${fault}.`); return; }
     m.last = said;
     this.say('watched', { job: a.jobId, level: +m.level.toFixed(2), usual: +m.usual.toFixed(2), said });
-    await this.shadow('watch', { job: a.jobId, deterministic: said });
-    if (said === 'fine') return;
-    // Paused once at most. When someone carries on with the print, they have looked at it.
+    if (said === 'fine') {
+      void this.queueShadow('watch', { job: a.jobId, deterministic: said });
+      return;
+    }
+    // Paused once at most BEFORE any optional shadow check so safety pauses are never delayed.
     if (said === 'pause' && !m.paused) {
       try { m.paused = await this.printer.pause(a.title); } catch (e) { this.say('pause_failed', { error: e.message }); }
-      if (m.paused) { this.alert(PAUSED); return; }
+      if (m.paused) {
+        this.alert(PAUSED);
+        void this.queueShadow('watch', { job: a.jobId, deterministic: said });
+        return;
+      }
     }
     this.alert('This print may be failing: the camera sees what looks like loose strands. Please look at it.');
+    void this.queueShadow('watch', { job: a.jobId, deterministic: said });
   }
 
   async archive(id) {
@@ -571,7 +605,8 @@ export class Pipeline {
 
     const plate = await this.plate.check({ useLastPrint: !s.fresh });
     this.say('plate_check', { job: id, verdict: plate.verdict, why: plate.why });
-    await this.shadow('plate_check', { job: id, deterministic: plate.verdict });
+    // Never delay the plate check / warm swap path on optional shadow checks.
+    void this.queueShadow('plate_check', { job: id, deterministic: plate.verdict, imageBuffer: plate.frame || plate.jpeg || null });
     j.why = { clear: undefined, occupied: 'the plate is not clear, a swap comes first', unknown: 'the camera cannot tell whether the plate is clear' }[plate.verdict];
     if (this.cfg.mode !== 'live') {
       this.say('would', { job: id, action: { clear: 'print', occupied: 'swap the plate, then check again', unknown: 'wait and alert' }[plate.verdict], slot: j.pick.slot, slot_why: j.pick.why });

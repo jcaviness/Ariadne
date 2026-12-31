@@ -68,11 +68,21 @@ test('config defaults keep Decision 2 off, shadow-only, and ignore paid keys', (
   assert.throws(() => loadConfig({ ARIADNE_DECISION_PLATE_EMPTY_YES: '0.3', ARIADNE_DECISION_PLATE_EMPTY_NO: '0.5' }), /must be less than/);
 });
 
-test('bed camera privacy guard allows Tapo C210 bed snapshots and blocks family cameras', () => {
-  for (const ok of ['tapo_c210_bed', 'tapo_c210', 'tapo-c210-a102', 'A102', 'A101', 'a101_bed', 'bed', 'plate', 'bed_cam']) {
+test('bed camera privacy guard allows only Tapo C210 A102 bed snapshots and strips URL credentials', () => {
+  for (const ok of ['tapo_c210_bed', 'tapo_c210', 'tapo-c210-a102', 'A102', 'a102_bed', 'bed', 'plate', 'bed_cam']) {
     assert.equal(isAllowedBedCamera(ok, 'rtsp://192.0.2.10:554/stream1'), true, ok);
     assert.doesNotThrow(() => assertBedCameraSource(ok));
   }
+  // A101 (whole workshop) must be blocked.
+  for (const ws of ['A101', 'a101_bed', 'tapo-c210-a101']) {
+    assert.equal(isAllowedBedCamera(ws, 'rtsp://192.0.2.10:554/stream1'), false, ws);
+    assert.throws(() => assertBedCameraSource(ws), /blocked_non_bed_camera_source/);
+  }
+  // Credentials in the camera URL must NOT trigger blocked-word matches.
+  assert.equal(isAllowedBedCamera('a102', 'rtsp://kitchen_user:master_pass@192.0.2.10:554/stream1'), true);
+  // Optional expectedHost ties the guard to the real camera address.
+  assert.equal(isAllowedBedCamera('a102', 'rtsp://192.0.2.10:554/stream1', '192.0.2.10'), true);
+  assert.equal(isAllowedBedCamera('a102', 'rtsp://192.0.2.99:554/stream1', '192.0.2.10'), false);
   for (const bad of [
     'living_room',
     'master_bedroom',
@@ -368,22 +378,25 @@ test('Pipeline default (flag off) makes zero Decision API calls; shadow mode log
   // Tick 3: print finishes cleanly; deterministic end_check says occupied -> print marked done despite shadow failed!
   rOn.finish('FINISH');
   const t3 = await rOn.tick();
+  await t3.flushShadow?.();
   assert.equal(t3.state.hold, null);
   assert.equal(t3.state.jobs['ZZ-test-001'].phase, 'done');
   assert.ok(t3.messages.some((m) => m.event === 'decision_shadow' && m.stage === 'end_check' && m.verdict === 'failed' && m.deterministic === 'occupied'));
   assert.equal(apiCalls.length, 3);
 
-  // 3. Shadow saying 'clear' when deterministic says 'occupied' MUST NEVER cause a print to start.
+  // 3. Shadow saying 'clear' when deterministic says 'occupied' MUST NEVER cause a print to start,
+  //    and tick() completes without blocking on shadow calls.
   const rOcc = rig({ verdicts: ['occupied'], cycler: false });
   rOcc.cfg.decision.enabled = true;
   rOcc.cfg.decision.apiKey = 'free-key-shadow-test';
   rOcc.cfg.decision.minIntervalMs = 0;
+  let lastPipeOcc;
   const clearEv = new DecisionEvaluator(rOcc.cfg, {
     now: () => rOcc.clock,
     fetchImpl: async () => mockResponse(200, noulResp({ empty: 1.0, spaghetti: 0.0, detached: 0.0 })),
   });
   rOcc.make = () =>
-    new Pipeline(rOcc.cfg, {
+    (lastPipeOcc = new Pipeline(rOcc.cfg, {
       store: rOcc.store,
       printer: rOcc.printer,
       plate: rOcc.plate,
@@ -399,13 +412,45 @@ test('Pipeline default (flag off) makes zero Decision API calls; shadow mode log
         writeFileSync(file, writeZip([['Metadata/plate_1.gcode', 'G1 X1 E1\n; EXECUTABLE_BLOCK_END\n']]));
         return { ok: true, errors: [], file, sliced: { minutes: 30, grams: 20 } };
       },
-    });
+    }));
   const tOcc = await rOcc.tick();
+  await lastPipeOcc.flushShadow();
   assert.equal(rOcc.starts.length, 0);
   assert.ok(tOcc.messages.some((m) => m.event === 'decision_shadow' && m.verdict === 'clear' && m.deterministic === 'occupied'));
 });
 
-test('CLI decision eval blocks non-bed filenames and falls back cleanly without API key', () => {
+test('shadow() checks throttle before grabbing a frame and reuses passed imageBuffer', async () => {
+  const cfg = loadConfig({
+    ARIADNE_DECISION_ENABLED: 'true',
+    ARIADNE_DECISION_API_KEY: 'free-key-throttle-test',
+    ARIADNE_DECISION_MIN_INTERVAL_MS: '60000',
+  });
+  let snapCalls = 0;
+  let clock = 100000;
+  const ev = new DecisionEvaluator(cfg, {
+    now: () => clock,
+    logFile: null,
+    fetchImpl: async () => mockResponse(200, noulResp({ empty: 1.0, spaghetti: 0.0, detached: 0.0 })),
+  });
+  const p = new Pipeline(cfg, {
+    store: { list: async () => [] },
+    printer: {},
+    plate: { setup: { views: { plate: { box: [1, 2, 3, 4] } } } },
+    decision: ev,
+    shadowSnap: async () => { snapCalls++; return FAKE_JPG; },
+    now: () => clock,
+  });
+  // Passing imageBuffer reuses frame without calling shadowSnap.
+  await p.shadow('plate_check', { imageBuffer: FAKE_JPG });
+  assert.equal(snapCalls, 0);
+  // Immediately calling again is throttled BEFORE touching shadowSnap.
+  clock += 1000;
+  const res = await p.shadow('plate_check', {});
+  assert.equal(res, null);
+  assert.equal(snapCalls, 0);
+});
+
+test('CLI decision eval respects disabled switch by default and allows --allow-disabled with limits on', () => {
   const d = tmp();
   const bedPic = join(d, 'a102_bed_01.jpg');
   const roomPic = join(d, 'living_room_01.jpg');
@@ -413,12 +458,17 @@ test('CLI decision eval blocks non-bed filenames and falls back cleanly without 
   writeFileSync(roomPic, FAKE_JPG);
 
   const env = { PATH: process.env.PATH, HOME: d, ARIADNE_STATE_DIR: join(d, 'state') };
-  const outBed = JSON.parse(execFileSync(process.execPath, ['bin/ariadne.js', 'decision', 'eval', bedPic], { env, encoding: 'utf8' }).trim());
+  const outDisabled = JSON.parse(execFileSync(process.execPath, ['bin/ariadne.js', 'decision', 'eval', bedPic], { env, encoding: 'utf8' }).trim());
+  assert.equal(outDisabled.verdict, 'unknown');
+  assert.equal(outDisabled.skipped, true);
+  assert.equal(outDisabled.reason, 'decision_shadow_disabled');
+
+  const outBed = JSON.parse(execFileSync(process.execPath, ['bin/ariadne.js', 'decision', 'eval', '--allow-disabled', bedPic], { env, encoding: 'utf8' }).trim());
   assert.equal(outBed.verdict, 'unknown');
   assert.equal(outBed.fallback, true);
   assert.equal(outBed.reason, 'missing_free_tier_api_key');
 
-  const outRoom = JSON.parse(execFileSync(process.execPath, ['bin/ariadne.js', 'decision', 'eval', roomPic], { env, encoding: 'utf8' }).trim());
+  const outRoom = JSON.parse(execFileSync(process.execPath, ['bin/ariadne.js', 'decision', 'eval', '--allow-disabled', roomPic], { env, encoding: 'utf8' }).trim());
   assert.equal(outRoom.verdict, 'unknown');
   assert.equal(outRoom.fallback, true);
   assert.equal(outRoom.reason, 'blocked_non_bed_camera_source');

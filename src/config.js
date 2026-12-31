@@ -56,6 +56,7 @@ export function loadConfig(env = process.env) {
       apiKey: env.ARIADNE_DECISION_API_KEY || '',
       model: env.ARIADNE_DECISION_MODEL || DECISION_MODEL,
       cameraId: env.ARIADNE_DECISION_CAMERA_ID || 'tapo_c210_bed',
+      cameraHost: env.ARIADNE_DECISION_CAMERA_HOST || '',
       resolution: decisionResolution,
       timeoutMs: num(env.ARIADNE_DECISION_TIMEOUT_MS, 10000),
       cooldownMs: num(env.ARIADNE_DECISION_COOLDOWN_MS, 300000),

@@ -30,8 +30,8 @@ ariadne plate prove <folder>       folder has clear/, occupied/ and missing/ (no
 ariadne plate check [corner|front] look at the plate now, or at one of the other spots
 ariadne watch <picture...>         how much loose plastic the spaghetti check sees in saved pictures; 0 is none
 ariadne watch prove <folder>       folder has strands/ (pictures of loose strands on this printer) and good/ (everything else it may see)
-ariadne decision eval <picture...> shadow-evaluate saved Tapo C210 bed snapshots with free-tier Gemini Decision 2 (log-only)
-ariadne decision calibrate <folder> evaluate clear/, occupied/, spaghetti/, detached/ bed snapshots and report [0, 1] thresholds
+ariadne decision eval <picture...> [--allow-disabled]  shadow-evaluate saved Tapo C210 A102 bed snapshots with free-tier Gemini Decision 2 (log-only; keeps limits on)
+ariadne decision calibrate <folder> [--allow-disabled] evaluate clear/, occupied/, spaghetti/, detached/ bed snapshots and report [0, 1] thresholds
 ariadne plates <0-10>              spare plates in the changer
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
 ariadne swapfrom <file>            print the swap moves found in the maker's self-test G-code
@@ -136,23 +136,25 @@ function ticker(lock) {
 }
 
 async function decisionCommand() {
-  if (!['eval', 'calibrate'].includes(sub) || !rest.length) {
-    throw new Error('usage: decision eval <picture...> or decision calibrate <folder>');
+  const allowDisabled = rest.includes('--allow-disabled');
+  const args = rest.filter((x) => x !== '--allow-disabled');
+  if (!['eval', 'calibrate'].includes(sub) || !args.length) {
+    throw new Error('usage: decision eval <picture...> [--allow-disabled] or decision calibrate <folder> [--allow-disabled]');
   }
   const ev = new DecisionEvaluator(cfg);
   if (sub === 'eval') {
-    for (const f of rest) {
-      const r = await ev.evaluate(readFileSync(f), { mimeType: mimeFor(f), sourceHint: f, stage: 'cli_eval', force: true });
-      console.log(JSON.stringify({ file: f, verdict: r.verdict, failure: r.failure, scores: r.scores, fallback: r.fallback, reason: r.reason }));
+    for (const f of args) {
+      const r = await ev.evaluate(readFileSync(f), { mimeType: mimeFor(f), sourceHint: f, stage: 'cli_eval', allowDisabled });
+      console.log(JSON.stringify({ file: f, verdict: r.verdict, failure: r.failure, scores: r.scores, fallback: r.fallback, skipped: r.skipped, reason: r.reason }));
     }
     return 0;
   }
   const samples = [];
   for (const label of ['clear', 'occupied', 'spaghetti', 'detached']) {
-    const dir = join(rest[0], label);
+    const dir = join(args[0], label);
     for (const f of existsSync(dir) ? readdirSync(dir).filter((x) => PIC.test(x)) : []) {
       const full = join(dir, f);
-      const r = await ev.evaluate(readFileSync(full), { mimeType: mimeFor(f), sourceHint: full, stage: 'cli_calibrate', force: true });
+      const r = await ev.evaluate(readFileSync(full), { mimeType: mimeFor(f), sourceHint: full, stage: 'cli_calibrate', allowDisabled });
       samples.push({ name: f, label, answers: r.answers, reason: r.reason });
     }
   }
