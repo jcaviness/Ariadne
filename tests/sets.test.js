@@ -130,3 +130,33 @@ test('a slot in trouble counts again with another spool, or on Resume', async ()
   const q = rig({ status: { trays: SLOTS } }), k = q.make(); k.state.bad = { 1: { why: 'ran out', spool: 'PLA|OLD|' } }; k.save(); await q.tick(); assert.equal(q.starts.length, 1);
 });
 test('the page says when more prints wait than plates are loaded', async () => { const r = set({ plates: 1 }, 4); await r.tick(); assert.match(r.page(), /3 prints are waiting, more than the loaded plates/); });
+
+test('final look still runs during rest when remainingMin is 1 or 0, stopping an empty plate (#26)', async () => {
+  for (const left of [1, 0]) {
+    const r = set({ plates: 5 }); await r.tick();
+    await r.tick(); r.rest(left); r.end = 'clear';
+    const t = await r.tick();
+    assert.equal(r.stops, 1, `expected stop when remainingMin=${left}`);
+    assert.equal(t.state.active?.end?.empty, true);
+  }
+});
+
+test('an unknown final plate verdict is recorded as unseen and stops a set from continuing (#26)', async () => {
+  const r = set({ plates: 5 }); await r.tick();
+  await r.tick(); r.rest(1); r.end = 'unknown';
+  let t = await r.tick();
+  assert.match(t.state.alert, /cannot check how it came out/);
+  r.finish(); t = await r.tick();
+  assert.equal(phase(t, 'P-1'), 'unseen');
+  assert.ok(t.state.hold, 'set should hold instead of continuing blindly');
+  await r.tick();
+  assert.equal(r.starts.length, 1, 'second plate of set must not start after unseen plate');
+});
+
+test('final pre-start guard refuses if filament color changed in the selected slot (#27)', async () => {
+  const r = rig({ status: { trays: [T(1, 'PLA', BLUE)] }, job: { ...open, filament: { type: 'PLA', color: 'blue', color_only: true } } });
+  r.later = { ...r.now, trays: [T(1, 'PLA', RED)] };
+  const t = await r.tick();
+  assert.equal(r.starts.length, 0);
+  assert.match(t.state.alert, /filament changed before start/);
+});
