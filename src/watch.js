@@ -7,7 +7,7 @@ import { join } from 'node:path';
 export const SIZE = 416;
 const BOX_MIN = 0.08, OVERLAP = 0.45;
 // How sure the detector has to be, and for how long. The levels are the ones Obico settled on for this model.
-export const RULE = { smooth: 12, short: 310, long: 7200, low: 0.38, high: 0.78, rise: 3.8, pause: 1.75, settle: 20 };
+export const RULE = { smooth: 12, short: 310, long: 7200, low: 0.38, high: 0.78, rise: 3.8, pause: 1.75, settle: 20, drift: 0.1 };
 
 export class Detector {
   constructor(dir) { this.dir = dir; }
@@ -46,15 +46,21 @@ export function total(boxes, confs) {
 export const watchBox = (box) => box && [box[0], +Math.max(0, box[1] - 0.15 * box[2]).toFixed(4), box[2]];
 
 // Adds one look to what is known. m.usual and m.seen outlive a print: whatever this camera always sees never counts as a failure.
-// Returns 'fine', 'warn' or 'pause'.
+// m.before keeps what was usual before this print, so a mess is never compared with itself. Returns 'fine', 'warn' or 'pause'.
 export function look(m, title, p) {
-  if (m.title !== title) Object.assign(m, { title, looks: 0, level: 0, recent: 0, paused: false });
+  if (m.title !== title) Object.assign(m, { title, looks: 0, level: 0, recent: 0, paused: false, last: undefined, before: { usual: m.usual || 0, seen: m.seen || 0 } });
   const mean = (old, count, span) => old + (p - old) / Math.min(span, count);
   m.looks++; m.seen = (m.seen || 0) + 1;
   m.level += (p - m.level) * (2 / (RULE.smooth + 1));
   m.recent = mean(m.recent, m.looks, RULE.short);
   m.usual = mean(m.usual || 0, m.seen, RULE.long);
   if (m.looks < RULE.settle) return 'fine';
-  const over = m.level - m.usual, bad = (v) => v >= RULE.low && (v > RULE.high || v > (m.recent - m.usual) * RULE.rise);
+  // This print may shift what is usual a little, never enough to hide a mess that was there from its first layer.
+  const usual = Math.min(m.usual, (m.before?.usual || 0) + RULE.drift), over = m.level - usual, bad = (v) => v >= RULE.low && (v > RULE.high || v > (m.recent - usual) * RULE.rise);
   return bad(over / RULE.pause) ? 'pause' : bad(over) ? 'warn' : 'fine';
 }
+
+// Pictures of a plate at rest, scored: loose strands or not. Nothing moves in front of the camera then, so the middle one of a few is enough.
+export const strands = (m, scores) => [...scores].sort((a, b) => a - b)[scores.length >> 1] - (m.before?.usual || 0) >= RULE.low;
+// What was seen of a failed print teaches nothing about what this camera usually sees.
+export const forget = (m) => { if (m.before) Object.assign(m, m.before); };

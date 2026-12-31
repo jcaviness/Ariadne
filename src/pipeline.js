@@ -7,7 +7,7 @@ import { printerReady } from './gate.js';
 import { checkSwapGcode, packGcode, sha256 } from './gcode3mf.js';
 import { liveProblems } from './config.js';
 import { decode } from './vision.js';
-import { Detector, SIZE, look, watchBox } from './watch.js';
+import { Detector, SIZE, look, strands, forget, watchBox } from './watch.js';
 import { statusText } from './status.js';
 
 const GUIDE = new URL('../PRINTING.md', import.meta.url);
@@ -133,21 +133,43 @@ export class Pipeline {
       // IDLE can appear for a moment before a new job starts.
       if (status.state === 'IDLE' && this.now() - a.at < 3 * 60000) return;
       const j = a.type === 'print' && this.state.jobs[a.jobId];
-      if (j && j.phase !== 'failed') { j.phase = 'failed'; this.state.needPicture = true; }
+      if (j && j.phase !== 'failed') { j.phase = 'failed'; this.state.needPicture = true; if (this.state.watch.title === a.title) forget(this.state.watch); }
       if (j) await this.picture();
       this.hold(a.type === 'cycle' ? 'the plate swap did not finish' : `print ${a.jobId} did not finish`);
       return;
     }
     if (a.type === 'cycle') { this.state.cycledFor = a.jobId; this.state.active = null; this.cleared(); this.say('plate_swapped', { plates: this.state.plates }); return; }
-    const job = this.state.jobs[a.jobId], w = this.state.watch, mess = w.title === a.title && w.last === 'pause' && !w.paused;
-    job.phase = mess ? 'failed' : 'done'; job.finishedAt = new Date(this.now()).toISOString();
+    const job = this.state.jobs[a.jobId], end = await this.ended(a);
+    // Neither printed nor failed until the camera has looked. Meanwhile no swap and no other job.
+    if (end.wait) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait}. Nothing else starts until it can.`); return; }
+    job.phase = end.bad ? 'failed' : 'done'; job.finishedAt = new Date(this.now()).toISOString();
+    if (end.bad && this.state.watch.title === a.title) forget(this.state.watch);
     Object.assign(this.state, { active: null, cycledFor: null, occupiedAt: null, needPicture: true });
     this.save();
     await this.picture();
     await this.archive(a.jobId);
-    this.say('print_done', { job: a.jobId });
-    // The printer says finished, but the camera saw a mess to the end and the pause did not take.
-    if (mess) this.hold(`print ${a.jobId} ended with what looks like loose strands on the plate`);
+    this.say(end.bad ? 'print_failed' : 'print_done', { job: a.jobId });
+    if (end.bad) this.hold(`print ${a.jobId} failed, although the printer says it finished: ${end.bad}`);
+  }
+
+  async see() { return this.detector.score(await this.frame(this.cfg.camera.url, { box: watchBox(this.plate.setup?.views.plate?.box), size: [SIZE, SIZE] })); }
+  // Loose strands on the plate while nothing moves. Throws when it cannot look.
+  async messy() {
+    if (!this.detector) throw new Error('nothing watches for loose strands');
+    const scores = [];
+    for (let i = 0; i < 3; i++) { if (i) await new Promise((r) => setTimeout(r, this.cfg.watch.gapMs)); scores.push(await this.see()); }
+    this.say('strands', { scores: scores.map((v) => +v.toFixed(2)) });
+    return strands(this.state.watch, scores);
+  }
+  // The printer says "finished" as well when the part came loose halfway and the rest was drawn in the air. So the camera has the last word.
+  async ended(a) {
+    const w = this.state.watch;
+    if (!(await this.light())) return { wait: 'the printer light could not be confirmed on' };
+    try { if (await this.messy()) return { bad: 'loose strands are on the plate' }; } catch (e) { return { wait: e.message }; }
+    if (w.title === a.title && w.last === 'pause' && !w.paused) return { bad: 'the camera saw loose strands while it printed' };
+    const plate = await this.plate.check({ useLastPrint: false });
+    this.say('end_check', { job: a.jobId, verdict: plate.verdict, why: plate.why });
+    return plate.verdict === 'clear' ? { bad: 'the plate looks empty, so the part is not where it was printed' } : {};
   }
 
   // Looks at a running print for about a minute and a half, once a pass. A fault here never stops a print; it is only said out loud.
@@ -158,7 +180,7 @@ export class Pipeline {
     for (let i = 0; i < c.looks; i++) {
       const next = Date.now() + c.gapMs;
       try {
-        const p = await this.detector.score(await this.frame(this.cfg.camera.url, { box: watchBox(this.plate.setup?.views.plate?.box), size: [SIZE, SIZE] }));
+        const p = await this.see();
         said = look(m, a.title, p); got++;
       } catch (e) { fault = e.message; if (!this.detector.session) break; }
       if (said === 'pause') break;
@@ -333,6 +355,8 @@ export class Pipeline {
     if (swap.why) return this.alert(`Job ${id} is waiting: the plate is not clear and ${swap.why}.`);
     if (this.state.plates < 1) return this.alert(`Job ${id} is waiting: the plate is not clear and there are no spare plates left.`);
     if (!status.homed) return this.alert(`Job ${id} is waiting: the plate is not clear and the printer has lost its position, so a swap is not safe.`);
+    // A swap moves the bed fast. It would drag loose strands into the printer.
+    try { if (await this.messy()) return this.hold('loose strands are on the plate, so a swap could pull them into the printer'); } catch (e) { return this.alert(`Job ${id} is waiting: the plate is not clear and the camera cannot check it for loose strands (${e.message}), so a swap is not safe.`); }
     this.state.occupiedAt = null;
     if (await this.send({ type: 'cycle', jobId: id, title: this.title('swap'), at: this.now() }, 'ariadne-swap.gcode.3mf', packGcode(swap.text), { tray: false })) this.say('swap_started', { plates: this.state.plates });
   }

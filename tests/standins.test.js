@@ -11,7 +11,7 @@ import { Mqtt } from '../src/mqtt.js';
 import { Printer } from '../src/printer.js';
 import { HomeAssistant, HomeAssistantWeb, discovery } from '../src/ha.js';
 import { decode } from '../src/vision.js';
-import { parseStl, checkMesh } from '../src/mesh.js';
+import { parseStl, checkMesh, footing } from '../src/mesh.js';
 import { toStl } from '../src/slicer.js';
 import { readZip } from '../src/zip.js';
 import { packGcode } from '../src/gcode3mf.js';
@@ -163,5 +163,5 @@ test('picture decoding, and no camera address in the error', opt, async () => {
 test('the spinning top becomes a sound mesh', opt, async () => {
   const c = config(), work = tmp(); cpSync(new URL('./fixtures/spinning_top.scad', import.meta.url), join(work, 't.scad'));
   const m = checkMesh(parseStl(readFileSync(await toStl(join(work, 't.scad'), work, c))));
-  assert.equal(m.ok, true, JSON.stringify(m)); assert.ok(readZip(packGcode('G90')).has('Metadata/plate_1.gcode'));
+  assert.equal(m.ok, true, JSON.stringify(m)); assert.equal(footing(parseStl(readFileSync(join(work, 'model.stl')))).hold, 'good', 'both of its pieces lie flat'); assert.ok(readZip(packGcode('G90')).has('Metadata/plate_1.gcode'));
 });

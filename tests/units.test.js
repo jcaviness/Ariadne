@@ -5,17 +5,17 @@ import { loadEnv } from '../src/envfile.js';
 import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { acquireLock } from '../src/util.js';
-import { parseStl, checkMesh } from '../src/mesh.js';
+import { parseStl, checkMesh, footing } from '../src/mesh.js';
 import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
 import { inspectSliced, checkSwapGcode, extractSwap } from '../src/gcode3mf.js';
 import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
 import { parseNotice, apply, listen, neighbours, look } from '../deploy/find.mjs';
-import { buildSettings, flattenProfile, toStl, usable } from '../src/slicer.js';
+import { buildSettings, flattenProfile, prepare, toStl, usable } from '../src/slicer.js';
 import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { discovery } from '../src/ha.js';
-import { look as watchLook, total, watchBox, RULE } from '../src/watch.js';
+import { look as watchLook, strands, forget, total, watchBox, RULE } from '../src/watch.js';
 import { colorName } from '../src/status.js';
 import { normalize } from '../src/printer.js';
 import { tmp, config, JOB } from './helpers.js';
@@ -225,4 +225,41 @@ test('the watch waits for a steady sign, and what this camera always sees is no 
   const m = {}; run(m, 'a', n(200, 0)); const mess = run(m, 'a', n(15, 2.5)); assert.equal(mess[0], 'fine'); assert.equal(mess.at(-1), 'pause');
   const lamp = {}; run(lamp, 'a', n(2000, 0.9)); assert.ok(run(lamp, 'b', n(300, 0.9)).every((x) => x === 'fine'), 'something in view that looks like strands');
   assert.ok(run({}, 'a', n(RULE.settle - 1, 5)).every((x) => x === 'fine'));
+});
+test('a mess from the first layer on is seen, and never becomes what is usual', () => {
+  const run = (m, title, levels) => levels.map((p) => watchLook(m, title, p)), n = (k, p) => Array(k).fill(p), m = {};
+  run(m, 'a', n(60, 0.05)); assert.ok(run(m, 'b', n(130, 2)).includes('pause')); assert.ok(m.usual > 1); assert.equal(strands(m, [2, 2, 2]), true);
+  forget(m); assert.deepEqual([+m.usual.toFixed(2), m.seen], [0.05, 60]); assert.ok(run(m, 'c', n(60, 2)).includes('pause'), 'the next print is watched as strictly');
+  assert.ok(run({}, 'a', n(60, 2)).includes('pause'), 'also in the very first print');
+});
+test('strands on a plate at rest: the middle of a few pictures decides', () => {
+  assert.equal(strands({}, [0.06, 3, 0.07]), false); assert.equal(strands({}, [0.5, 0, 0.6]), true); assert.equal(strands({ before: { usual: 0.9 } }, [1, 1, 1]), false);
+});
+
+// A solid turned around an upright axis: pairs of radius and height, from the bottom up.
+const turned = (rings, x = 0, n = 48) => {
+  const at = ([r, z], i) => [x + r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n), z], t = [], lo = rings[0], hi = rings.at(-1);
+  for (let i = 0; i < n; i++) {
+    t.push([x, 0, lo[1]], at(lo, i + 1), at(lo, i), [x, 0, hi[1]], at(hi, i), at(hi, i + 1));
+    for (let k = 1; k < rings.length; k++) { const [a, b] = [rings[k - 1], rings[k]]; t.push(at(a, i), at(a, i + 1), at(b, i + 1), at(a, i), at(b, i + 1), at(b, i)); }
+  }
+  return Float32Array.from(t.flat());
+};
+const TIPPY = [[2, 0], [6, 4], [20, 14], [7, 18], [4, 32], [3, 34]]; // the first top, which stood on its tip, came loose and ended as strands
+test('a part that stands on too small a foot is found', () => {
+  const on = (rings, x) => { const t = turned(rings, x); assert.equal(checkMesh(t).ok, true, JSON.stringify(checkMesh(t))); return footing(t); };
+  assert.deepEqual([on(TIPPY).hold, on(TIPPY).part_mm, on(TIPPY).height_mm], ['none', 40, 34]);
+  assert.equal(on([[0.8, 0], [10, 5], [15, 15], [10, 25], [0.8, 30]]).hold, 'none', 'a ball');
+  assert.equal(on([[4, 0], [4, 150]]).hold, 'none', 'a pole'); assert.equal(on([[5, 0], [5, 100]]).hold, 'brim', 'a tall pin'); assert.equal(on([[6, 0], [20, 20]]).hold, 'brim', 'a cone on its small end');
+  for (const good of [[[20, 0], [20, 30]], [[20, 0], [2, 34]], [[2, 0], [2, 4]]]) assert.equal(on(good).hold, 'good');
+  assert.equal(footing(parseStl(cube())).hold, 'good');
+  assert.equal(footing(Float32Array.from([...turned([[20, 0], [20, 30]]), ...turned(TIPPY, 50)])).hold, 'none', 'each piece stands by itself');
+});
+test('such a part is refused with the reason, or gets a brim, before the slicer runs', async () => {
+  const d = fakeProfiles(), work = tmp(), c = config(); c.slicer.profilesDir = d; c.slicer.bin = '/nonexistent/slicer';
+  const stl = (rings) => { const t = turned(rings), b = Buffer.alloc(84 + (t.length / 9) * 50); b.writeUInt32LE(t.length / 9, 80); t.forEach((v, i) => b.writeFloatLE(v, 84 + Math.floor(i / 9) * 50 + 12 + (i % 9) * 4)); const f = join(tmp(), 'p.stl'); writeFileSync(f, b); return f; };
+  const r = await prepare(JOB, stl(TIPPY), work, c); assert.equal(r.ok, false); assert.match(r.errors[0], /would come loose: it stands on a foot of only 12\.5 mm2, 4 mm wide, and is 34 mm tall and 40 mm wide\. Give it a wide flat base/);
+  const brim = async (rings, job) => { await assert.rejects(prepare({ ...JOB, ...job }, stl(rings), work, c), /could not start/); const p = JSON.parse(readFileSync(join(work, 'process.json'), 'utf8')); return [p.brim_type, p.brim_width]; };
+  assert.deepEqual(await brim([[5, 0], [5, 100]], { brim: 'none' }), ['outer_only', '8']); assert.deepEqual(await brim(TIPPY, { supports: 'auto' }), ['outer_only', '8']);
+  assert.notEqual((await brim([[20, 0], [20, 30]], {}))[0], 'outer_only');
 });

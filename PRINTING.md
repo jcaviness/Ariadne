@@ -44,7 +44,8 @@ Go back to the owner only when nothing loaded can do the job safely. Say which f
 - `source_file` is the exact name of the design.
 - `mode` is `lan_dev_direct` to print, `dry_run_fallback` to check and slice only.
 - `filament.type` is the first word `STATUS.txt` gives for the slot, and `target_slot` is that slot.
-- The last two lines are optional. So is `"brim": "outer"`, a flat rim that helps a tall or narrow part hold on to the plate.
+- The last two lines are optional. So is `"brim": "outer"`, a flat rim that helps a tall or narrow part hold on to the plate. Ariadne adds that rim by itself when the foot is small.
+- **Never stand a part on a tip, a ball or a thin edge.** The part comes loose halfway and the rest is printed as loose strands. Give it a wide flat base, turn it over, or split it into pieces that each lie flat, with a peg and hole to join them. `tests/fixtures/spinning_top.scad` shows how. Ariadne refuses a part that cannot stand and gives the size of its foot.
 
 ## 4. Read the answer
 
@@ -54,7 +55,7 @@ Look at `STATUS.txt` once, about five minutes later. Do not keep checking after 
 |---|---|
 | waiting: next in line, or the printer is busy or warm | Nothing. It prints by itself. |
 | waiting: a slot is empty or holds something else | Choose again from what is loaded and send a new job that replaces this one. |
-| REFUSED | Fix the reason and send a new job that replaces this one. |
+| REFUSED | Fix the reason and send a new job that replaces this one. For `would come loose`, change the design, not the job file. |
 | printing, printed | Tell the owner in a line. |
 | FAILED | Do not send it again until the owner has looked at the printer. |
 

@@ -20,5 +20,6 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 - Never start a print, a swap or live mode as a test.
 - Never loosen the plate check to get a print going. When it calls an empty plate occupied, take more empty pictures in that light, add some as references, and run `plate prove` again.
 - Never raise the levels in `src/watch.js` to stop a warning. When it warns about good prints, save the picture and look at what it saw.
+- Never take the printer's word that a print worked: it also says "finished" when the part came loose. The camera has the last word (`ended` in `src/pipeline.js`), and nothing may skip it or the look for loose strands before a swap.
 - Never run two copies against one printer.
 - Never put an address, serial number, user name, password or code in this repo. It is public.

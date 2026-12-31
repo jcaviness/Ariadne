@@ -14,7 +14,7 @@ function rig({ verdicts = ['clear'], status = {}, live = true, cycler = true, pr
   const dir = tmp(), swap = join(dir, 'swap.gcode');
   writeFileSync(swap, SWAP);
   const cfg = config({ ARIADNE_MODE: live ? 'live' : 'dry_run', ARIADNE_PRINTER_HOST: 'p', ARIADNE_PRINTER_SERIAL: 's', ARIADNE_PRINTER_ACCESS_CODE: 'x', ARIADNE_CAMERA_URL: 'rtsp://c', ARIADNE_WATCH_DIR: watched ? 'w' : '', ARIADNE_WATCH_GAP_MS: '0', ARIADNE_CYCLER_ENABLED: String(cycler), ARIADNE_CYCLER_GCODE: swap, ARIADNE_CYCLER_GCODE_SHA256: sha256(SWAP) });
-  const r = { cfg, dir, clock: 1e12, now: { ...IDLE, ...status }, starts: [], checks: 0, verdicts, startError: null, swap, lights: 0, loose: 0, pauses: 0, looks: 0 };
+  const r = { cfg, dir, clock: 1e12, now: { ...IDLE, ...status }, starts: [], checks: 0, verdicts, startError: null, swap, lights: 0, loose: 0, pauses: 0, looks: 0, ends: 0 };
   r.store = new LocalStore(dir);
   writeFileSync(join(dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, ...job })); writeFileSync(join(dir, 'Inbox', 'part.stl'), 'x');
   r.detector = { open: async () => { if (r.noDetector) throw new Error('the detector is broken'); }, score: async () => { if (r.noDetector) throw new Error('the detector is broken'); r.looks++; return r.loose; } };
@@ -24,7 +24,11 @@ function rig({ verdicts = ['clear'], status = {}, live = true, cycler = true, pr
     status: async () => { if (!r.now) throw new Error('offline'); return r.now; },
     startJob: async (o) => { if (r.startError === 'before') throw new Error('no'); const why = o.guard(r.later || r.now); if (why) return { refused: why }; o.onSent(); if (r.startError === 'after') throw new Error('lost'); r.starts.push(o); r.now = { ...r.now, state: 'RUNNING', idle: false, job: o.title }; return { confirmed: true }; },
   };
-  r.plate = { ready: proven, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberLastPrint: async () => { if (r.noPicture) return false; r.plate.remembered++; return true; }, check: async () => ({ verdict: r.verdicts[Math.min(r.checks++, r.verdicts.length - 1)], why: 'test' }) };
+  r.plate = { ready: proven, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberLastPrint: async () => { if (r.noPicture) return false; r.plate.remembered++; return true; }, check: async ({ useLastPrint } = {}) => {
+    // The look at a finished print, which has its part on the plate unless r.end says otherwise.
+    if (useLastPrint === false && !/-swap-/.test(r.now.job)) { r.ends++; return { verdict: r.end || 'occupied', why: 'test' }; }
+    return { verdict: r.verdicts[Math.min(r.checks++, r.verdicts.length - 1)], why: 'test' };
+  } };
   r.make = () => new Pipeline(cfg, { store: r.store, printer: r.printer, plate: r.plate, detector: r.detector, frame: async () => Buffer.alloc(3), now: () => r.clock, prepareJob: async (j, _s, work) => { if (r.refuse?.(j)) return { ok: false, stage: 'mesh', errors: ['mesh is not watertight'] }; const file = join(work, 'out.3mf'); writeFileSync(file, 'sliced'); return { ok: true, errors: [], file, sliced: { minutes: 30 } }; } });
   r.make().setPlates(plates);
   r.tick = async (min = 2) => { r.clock += min * 60000; return r.make().tick(); };
@@ -199,7 +203,34 @@ test('a pause the printer did not take is tried again and said out loud', async 
 });
 test('a mess that ran to the end is a failed print: no swap and no next job on top of it', async () => {
   const r = await printing({ verdicts: ['clear', 'occupied'] }); r.send('ZZ-2'); r.loose = 3; r.pauseFails = true; await r.tick(); r.finish(); let t;
-  for (let i = 0; i < 4; i++) t = await r.tick(); assert.match(t.state.alert, /ended with what looks like loose strands/); assert.deepEqual(r.kinds(), ['print']); assert.match(r.line(JOB.job_id), /FAILED/);
+  for (let i = 0; i < 4; i++) t = await r.tick(); assert.match(t.state.alert, /failed, although the printer says it finished: loose strands are on the plate/); assert.deepEqual(r.kinds(), ['print']); assert.match(r.line(JOB.job_id), /FAILED/);
+});
+// The printer says "finished" in every one of these.
+const ends = {
+  'strands nobody saw while it printed': [(r) => { r.loose = 2; }, /loose strands are on the plate/],
+  'the part is gone': [(r) => { r.end = 'clear'; }, /plate looks empty, so the part is not where it was printed/],
+};
+for (const [name, [make, why]] of Object.entries(ends)) test(`finished, but failed (${name}): never recorded as printed, nothing follows`, async () => {
+  const r = await printing({ verdicts: ['clear', 'occupied'] }); r.send('ZZ-2'); await r.tick(); make(r); r.finish(); let t = await r.tick();
+  assert.equal(t.state.jobs[JOB.job_id].phase, 'failed'); assert.match(t.state.alert, why); assert.match(r.line(JOB.job_id), /FAILED/); assert.equal(t.messages.some((m) => m.event === 'print_done'), false);
+  for (let i = 0; i < 4; i++) t = await r.tick(); assert.deepEqual(r.kinds(), ['print']);
+});
+test('a print the watch wanted to pause has failed, also when the last picture looks fine', async () => {
+  const r = await printing(); r.loose = 3; r.pauseFails = true; await r.tick(); r.loose = 0; r.finish(); assert.match((await r.tick()).state.alert, /saw loose strands while it printed/);
+  const s = await printing(); s.loose = 3; await s.tick(); s.loose = 0; s.now.state = 'RUNNING'; s.finish(); assert.equal((await s.tick()).state.jobs[JOB.job_id].phase, 'done', 'someone looked at the pause and carried on');
+});
+for (const broken of ['noDetector', 'dark']) test(`a finished print waits for its last look (${broken}): not printed, not failed, nothing follows`, async () => {
+  const r = await printing({ verdicts: ['clear', 'occupied'] }); r.send('ZZ-2'); await r.tick(); r[broken] = true; r.finish(); let t; for (let i = 0; i < 4; i++) t = await r.tick();
+  assert.equal(t.state.jobs[JOB.job_id].phase, 'printing'); assert.match(t.state.alert, /has ended, but the camera cannot check how it came out/); assert.deepEqual(r.kinds(), ['print']);
+  r[broken] = false; await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); await r.tick(); assert.deepEqual(r.kinds(), ['print', 'swap']);
+});
+test('no swap on top of loose strands, and none when nobody can look for them', async () => {
+  const r = rig({ verdicts: ['occupied'] }); r.loose = 2; await r.tick(); let t; for (let i = 0; i < 4; i++) t = await r.tick(); assert.deepEqual(r.starts, []); assert.match(t.state.alert, /^Stopped: loose strands are on the plate, so a swap could pull them/); assert.equal(t.state.plates, 3);
+  const s = rig({ verdicts: ['occupied'] }), { score } = s.detector; s.detector.score = async () => { throw new Error('no picture'); }; for (let i = 0; i < 4; i++) t = await s.tick(); assert.deepEqual(s.starts, []); assert.match(t.state.alert, /cannot check it for loose strands \(no picture\)/);
+  s.detector.score = score; for (let i = 0; i < 3; i++) await s.tick(); assert.equal(s.kinds()[0], 'swap');
+});
+test('a failed print does not change what the watch calls usual', async () => {
+  const r = await printing(); const { usual, seen } = r.make().state.watch.before; r.loose = 3; r.pauseFails = true; await r.tick(); r.finish(); const t = await r.tick(); assert.deepEqual([t.state.watch.usual, t.state.watch.seen], [usual, seen]);
 });
 test('a print that cannot be watched is said, not stopped', async () => {
   const r = await printing(); r.noDetector = true; const t = await r.tick(); assert.match(t.state.alert, /not being watched: the detector is broken/); assert.equal(r.pauses, 0);

@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, extname } from 'node:path';
 import { run } from './util.js';
-import { parseStl, checkMesh } from './mesh.js';
+import { parseStl, checkMesh, footing } from './mesh.js';
 import { inspectSliced } from './gcode3mf.js';
 
 const PROFILES = {
@@ -57,6 +57,7 @@ export function buildSettings(dir, job) {
   if (job.infill_pct !== undefined) proc.sparse_infill_density = `${job.infill_pct}%`;
   proc.enable_support = job.supports && job.supports !== 'none' ? '1' : '0';
   if (job.brim) proc.brim_type = { auto: 'auto_brim', none: 'no_brim', outer: 'outer_only' }[job.brim] || 'auto_brim';
+  if (job.brim === 'outer') proc.brim_width = '8';
   proc.curr_bed_type = job.plate_type === 'cool' ? 'Cool Plate' : 'Textured PEI Plate';
   return { machine, process: proc, filament };
 }
@@ -76,8 +77,12 @@ export async function toStl(source, work, cfg) {
 export async function prepare(job, source, work, cfg) {
   mkdirSync(work, { recursive: true });
   const stl = await toStl(source, work, cfg);
-  const mesh = checkMesh(parseStl(readFileSync(stl)));
+  const tris = parseStl(readFileSync(stl)), mesh = checkMesh(tris);
   if (!mesh.ok) return { ok: false, stage: 'mesh', errors: mesh.errors, mesh };
+  // Supports hold a part up as well, so with them a small foot only needs the rim.
+  const foot = mesh.foot = footing(tris), held = job.supports && job.supports !== 'none';
+  if (foot.hold === 'none' && !held) return { ok: false, stage: 'mesh', errors: [`the part would come loose: it stands on a foot of only ${foot.area_mm2} mm2, ${foot.width_mm} mm wide, and is ${foot.height_mm} mm tall and ${foot.part_mm} mm wide. Give it a wide flat base, turn it over, or split it`], mesh };
+  if (foot.hold !== 'good') { job = { ...job, brim: 'outer' }; mesh.brim = 'added, the foot is small'; }
   const settings = buildSettings(cfg.slicer.profilesDir, job), paths = {};
   for (const [k, v] of Object.entries(settings)) writeFileSync((paths[k] = join(work, `${k}.json`)), JSON.stringify(v));
   const name = `${job.job_id}.gcode.3mf`;

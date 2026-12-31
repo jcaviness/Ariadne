@@ -39,10 +39,15 @@ Live printing needs the detector; without it nothing prints. It is the trained m
 | --- | --- |
 | what looks like some loose strands | sends an alert, the print goes on |
 | a lot of them | pauses the print, once, and sends an alert |
-| a lot of them right to the end, and the pause did not take | counts the print as failed and stops: no swap, no next job |
+| a lot of them, and the pause did not take | counts the print as failed and stops: no swap, no next job |
+| the print has ended, and loose strands are on the plate or the part is not there | the same, although the printer says it finished |
+| the print has ended, but the light, camera or detector is down | waits and sends an alert: not printed, not failed, no swap, no next job |
+| loose strands on the plate right before a swap | no swap, stops |
 | nothing, because the camera or detector is down | says that this print is not being watched, the print goes on |
 
-While a print is paused nothing else is sent, no swap and no next job. Resume it on the printer to go on, or stop it there: then Ariadne stops too until someone clears up and presses Resume. The detector knows strands. A part that comes loose and stays in one piece, or a poor surface, it does not see.
+While a print is paused nothing else is sent, no swap and no next job. Resume it on the printer to go on, or stop it there: then Ariadne stops too until someone clears up and presses Resume. The detector knows strands. A part that comes loose in one piece but stays on the plate, or a poor surface, it does not see.
+
+A part that stands on too small a foot is the usual reason a print comes loose, so that is checked before slicing (`footing` in `src/mesh.js`): a small foot gets a flat rim, one that cannot hold gets the job refused with the reason.
 
 ## Set up
 
