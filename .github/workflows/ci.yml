@@ -1,0 +1,90 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm ci
+      - run: npm test
+  standins:
+    # In a container: on the hosted Ubuntu image the broker would not start from a temp folder config.
+    runs-on: ubuntu-latest
+    container: node:20-bookworm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq mosquitto ffmpeg openscad
+      - run: ARIADNE_STANDINS=1 npm test
+  # The real slicer, installed by the same script a home server uses, on a machine that is thrown away.
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Note what is here first
+        run: |
+          sudo loginctl enable-linger "$USER"; echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          dpkg-query -W -f '${Package}:${Architecture} ${Version}\n' | sort > "$RUNNER_TEMP/before"
+          systemctl list-units --type=service --state=running --no-legend --plain | awk '{print $1}' | grep -vE 'user@|packagekit|fwupd|update|motd|apt|systemd-' | sort | while read -r u; do echo "$u $(systemctl show -p MainPID --value "$u")"; done > "$RUNNER_TEMP/units"
+      - run: deploy/setup.sh check || true
+      - run: deploy/setup.sh install
+      - name: Nothing that was here changed
+        run: |
+          dpkg-query -W -f '${Package}:${Architecture} ${Version}\n' | sort > "$RUNNER_TEMP/after"
+          test -z "$(comm -23 "$RUNNER_TEMP/before" "$RUNNER_TEMP/after")"
+          while read -r u pid; do test "$(systemctl show -p MainPID --value "$u")" = "$pid" || { echo "$u restarted"; exit 1; }; done < "$RUNNER_TEMP/units"
+      - run: deploy/setup.sh trial
+      - name: The toys and printed helpers slice as they are, and the drop rails only once they are measured
+        run: |
+          deploy/setup.sh trial parts/toy-boat-whale
+          deploy/setup.sh trial parts/plate-rack
+          ! deploy/setup.sh trial parts/drop-rails
+          M="$RUNNER_TEMP/rails"; cp -r parts/drop-rails "$M"
+          sed -i 's/^ramp_height = 0;/ramp_height = 70;/; s/^to_edge     = 0;/to_edge = 60;/' "$M"/*.scad
+          deploy/setup.sh trial "$M"
+      - name: The spaghetti detector installs, and tells a drawn tangle from a plain picture
+        run: |
+          deploy/setup.sh watch; grep -q '^ARIADNE_WATCH_DIR=/' ~/.config/ariadne/ariadne.env
+          P="$RUNNER_TEMP/pictures"; mkdir -p "$P"; node tests/fixtures/strands.mjs "$P"
+          node bin/ariadne.js watch "$P/plain.ppm" "$P/mess.ppm" | tee "$P/out"
+          awk '/plain/{p=$1} /mess/{m=$1} END{exit !(p<0.1 && m>1)}' "$P/out"
+      - name: The real sliced file uses the A1 mini's own moves and ends where a plate swap can start
+        run: |
+          G="$RUNNER_TEMP/top.gcode"; unzip -p "$(ls /tmp/tmp.*/jobs/Sliced/ZZ-TEST-TOP.gcode.3mf | head -1)" Metadata/plate_1.gcode > "$G"
+          sed '/^; CONFIG_BLOCK_START/,/^; CONFIG_BLOCK_END/d' "$G" > "$G.moves"; tail -60 "$G.moves"
+          grep -q '^;=* machine: A1 mini' "$G.moves"
+          # Up to Z180, then bed forward, and after that no move but the 1 mm down, and the motors stay on.
+          awk '/^ *G1 Z180/{z=1} /^G1 X-13 Y180/{if(z)at=NR; bad=0; next} at&&/^ *(M18|M84|G[0-3] .*[XYZ])/&&!/^G1 Z-1 F600/{bad=1} END{exit !(at&&!bad)}' "$G.moves"
+          # The weight has to be read from it, or every job without a color would take slot 1.
+          node -e 'const r = JSON.parse(fs.readFileSync(process.argv[1])); console.log(r.sliced); process.exit(r.sliced.grams > 0 ? 0 : 1)' "$(ls /tmp/tmp.*/jobs/Sliced/ZZ-TEST-TOP.slice_report.json | head -1)"
+      - name: The timer runs in test mode, settings are private, a second install keeps them
+        run: |
+          F=~/.config/ariadne/ariadne.env
+          test "$(stat -c %a "$F")" = 600; grep -qx ARIADNE_MODE=dry_run "$F"
+          printf 'zz.invalid\nzz user\nzz p@ss:/w#rd\n' | script -qec 'deploy/setup.sh connect camera' /dev/null > "$RUNNER_TEMP/out" || true
+          grep -qx 'ARIADNE_CAMERA_URL=rtsp://zz%20user:zz%20p%40ss%3A%2Fw%23rd@zz.invalid:554/stream1' "$F"
+          ! grep -qE 'p@ss|p%40ss' "$RUNNER_TEMP/out"
+          deploy/setup.sh install; grep -q zz.invalid "$F"
+          printf 'BAMBU_HOST=127.0.0.1\nHA_URL=http://zzha.invalid:8123\nHA_TOKEN=zztoken\nTAPO_CAMERA_IP=zzcam.invalid\nTAPO_CAMERA_USER=zzu\nTAPO_CAMERA_PASS=zzp\n' | deploy/setup.sh adopt | tee "$RUNNER_TEMP/adopt"
+          grep -qx 'ARIADNE_HA_TOKEN=zztoken' "$F"; grep -q '@zz.invalid' "$F"; ! grep -q zz "$RUNNER_TEMP/adopt"; test "$(stat -c %a "$F")" = 600
+          for i in 1 2 3; do printf ';swap start %s\nG0 X-10 F5000 ; park\nG0 Z175\nG0 Y182\nG0 Y-5 F200\n;swap end\n' $i; done > "$RUNNER_TEMP/selftest.gcode"
+          deploy/setup.sh swap "$RUNNER_TEMP/selftest.gcode"; grep -qE '^ARIADNE_CYCLER_GCODE_SHA256=[0-9a-f]{64}$' "$F"; ! grep -qx ARIADNE_CYCLER_ENABLED=true "$F"
+          systemctl --user start ariadne-watcher.service; systemctl --user is-active ariadne-watcher.timer
+          node bin/ariadne.js status; deploy/setup.sh check
+          deploy/setup.sh remove; ! systemctl --user cat ariadne-watcher.timer 2>/dev/null; test -f "$F"

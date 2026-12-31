@@ -1,0 +1,42 @@
+# The sensors, buttons and picture arrive in Home Assistant by themselves over MQTT; this only adds the phone alert.
+# Add it in Settings > Automations (Edit in YAML, everything under "automation:" without the dash), or load it as a package.
+# A package only loads when "packages:" sits under "homeassistant:" in configuration.yaml. Set your own notify service at the end.
+automation:
+  - id: ariadne_needs_attention
+    alias: Ariadne needs attention
+    mode: queued
+    triggers:
+      - trigger: state
+        entity_id: sensor.ariadne_alert
+        id: new
+      # What came up overnight and is still open.
+      - trigger: time
+        at: "07:00:00"
+        id: morning
+      - trigger: state
+        entity_id: sensor.ariadne_status
+        to: unavailable
+        for: "00:10:00"
+        id: silent
+    variables:
+      alert: "{{ states('sensor.ariadne_alert') }}"
+      open: "{{ alert not in ['None', '', 'unknown', 'unavailable'] }}"
+      silent: "{{ is_state('sensor.ariadne_status', 'unavailable') }}"
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.id == 'silent' or (trigger.id == 'morning' and (open or silent))
+             or (trigger.id == 'new' and open and trigger.from_state is not none and trigger.from_state.state != alert) }}
+      # Overnight only a stop or a paused print is worth a buzz. The rest waits until 7.
+      - condition: or
+        conditions:
+          - condition: time
+            after: "07:00:00"
+            before: "22:00:00"
+          - condition: template
+            value_template: "{{ alert.startswith('Stopped') or 'printer is paused' in alert }}"
+    actions:
+      - action: notify.notify
+        data:
+          title: 3D printer
+          message: "{{ alert if open else 'Ariadne has not reported for a while, so nothing prints until it is back.' }}"

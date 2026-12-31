@@ -1,0 +1,15 @@
+[Unit]
+Description=Ariadne print watcher (one pass, and more while a print runs)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ariadne
+ExecStart=/usr/bin/env node %h/ariadne/bin/ariadne.js tick
+# Each pass ends itself after 20 minutes; this is for a whole print.
+TimeoutStartSec=2d
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
