@@ -7,8 +7,8 @@ Printed parts that help Ariadne. `deploy/setup.sh trial parts/<folder>` slices a
 Two equal rails that hold up to five build plates on edge. They keep the used and spare plates in one place and unbent, so that reloading is one trip. Bent plates are a reason other owners of plate changers give for plates that get stuck on their way out.
 
 - Place: a shelf or table away from the printer, with the rails 10 to 14 cm apart. Plates stand in the slots across both rails. The holes take two screws each if it goes on a shelf.
-- Size: 170 x 44 x 31 mm each, flat foot, no supports, PLA.
-- Nothing had to be measured. The slots are 4 mm at the bottom and 13 mm at the top, much wider than a plate.
+- Size: 170 x 30 x 23 mm each, flat foot, no supports, PLA.
+- Nothing had to be measured. The slots are 4 mm at the bottom and 11 mm at the top, much wider than a plate.
 - It is also the first real set of two plates (`"set"` in the job files), so it tests that on the printer.
 
 ## drop-rails: measure first

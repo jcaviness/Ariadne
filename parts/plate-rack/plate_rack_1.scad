@@ -1,14 +1,14 @@
-// Plate rack, 1 of 2 equal rails, 170 x 44 x 31 mm. Lies flat, prints without supports.
+// Plate rack, 1 of 2 equal rails, 170 x 30 x 23 mm. Lies flat, prints without supports.
 // Stand the two rails 10 to 14 cm apart and put build plates in on edge, across both rails.
-// The slots are 4 mm wide at the bottom and open to 13 mm, so the plate's exact thickness does not matter.
+// The slots are 4 mm wide at the bottom and open to 11 mm, so the plate's exact thickness does not matter.
 slots  = 5;
 pitch  = 32;   // from one plate to the next
 long   = slots * pitch + 10;
-deep   = 44;
+deep   = 30;
 base   = 5;
-high   = 26;   // of the fins above the base
+high   = 18;   // of the fins above the base
 bottom = 4;    // slot width at the bottom
-top    = 13;   // slot width at the top
+top    = 11;   // slot width at the top
 
 function mid(i) = 5 + pitch / 2 + i * pitch;
 
