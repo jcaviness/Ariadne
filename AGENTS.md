@@ -27,4 +27,5 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 - Never start anything after a swap before the camera has shown that the old plate is off the front (`gone`) and the new one is clear (`arrived`), and never push an old plate twice.
 - Never print a failed plate of a set more than once more by itself, and never go on after two failures in a row.
 - Never run two copies against one printer.
+- Never keep a second video stream of the plate camera open while Ariadne prints. The camera allows only a few connections, and Ariadne then misses looks. Take the pictures it saves instead.
 - Never put an address, serial number, user name, password or code in this repo. It is public.

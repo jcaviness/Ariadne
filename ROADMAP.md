@@ -6,8 +6,8 @@ Each line has an issue with what is known, what is left and when it is done. Tak
 
 ## Now: before it may print by itself
 
-1. Teach the camera where a swap leaves the bed (#17), and what the front looks like with and without a stuck plate (#24). The pictures are there; no print is needed
-2. Watch one good print with the warm swap at its end: #13
+1. Done on December 31: the camera knows where a swap leaves the bed (#17) and what the front looks like with and without a stuck plate (#24), with both proofs passed
+2. Done once on December 31, and once more is needed: a good print with the warm swap at its end. The swap ran by itself; the look at the front afterwards took the lit screen for a stuck plate and stopped. That is taught, and not yet seen in a swap: #13, #24
 3. See the check for failed prints catch real loose strands while they happen (#11), and that print being dumped (#14)
 4. Teach the empty corner and try finding a lost position: #15
 5. Find out whether Stop halts moves that are sent directly: #16
