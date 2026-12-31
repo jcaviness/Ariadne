@@ -1,10 +1,10 @@
 # Ariadne
 
-Prints jobs on a Bambu Lab A1 mini by itself. A job lands in a Drive folder, gets checked and sliced, and prints once a camera shows the plate is clear. If the plate is not clear, the PlateCycler C1M swaps it and the job prints on the new one. While a job prints, a detector on the same machine watches for loose strands and pauses a print that is going wrong.
+Prints jobs on a Bambu Lab A1 mini by itself. A job lands in a Drive folder, gets checked and sliced, and prints once a camera shows the plate is clear. At the end of each print the PlateCycler C1M drops the plate, part and all, into a basket and puts a new one on, also when the print failed, so nobody has to reach into the printer. While a job prints, a detector on the same machine watches for loose strands.
 
 No cloud printing and no outside AI. It needs Node 20+, `ffmpeg`, `openscad`, `rclone` and OrcaSlicer, and no npm package but the one that runs the detector.
 
-How to get a part printed is in `PRINTING.md`, how to work on the code in `AGENTS.md`.
+How to get a part printed is in `PRINTING.md`, how to work on the code in `AGENTS.md`, and what comes next in `ROADMAP.md`.
 
 ## What happens on each pass
 
@@ -12,7 +12,7 @@ A systemd timer runs `ariadne tick` every two minutes.
 
 1. Follow the print or plate swap already under way, and watch a running print for about a minute and a half.
 2. Read new jobs from `Inbox`, check them, slice them, and save the result in `Sliced`.
-3. Check the printer: idle, no errors, bed cool, right nozzle, right filament in the slot.
+3. Check the printer: idle, no errors, right nozzle, right filament in the slot.
 4. Look at the plate with the camera.
 5. Bring `STATUS.txt` in the print folder up to date: what is loaded, plates left, and how each job is doing.
 
@@ -23,7 +23,17 @@ A systemd timer runs `ariadne tick` every two minutes.
 | unsure, dark, camera moved or offline | nothing; it waits and sends an alert |
 | still not clear after a swap | stops until someone presses Resume |
 
-The printer is checked again right before a start command goes out. It never swaps while a print is running or paused, with a warm bed, with no plates left, with a changed swap file, or when the printer has lost its position. Ariadne's prints end with the motors on and the bed fully forward, so a swap can follow; a power cut or a print started some other way loses the position. Homing onto a finished part would crash the nozzle, so that last one always needs a person.
+The printer is checked again right before a start command goes out. It never swaps while a print is running or paused, with an error on the printer, with no plates left, or with a changed swap file.
+
+### How a plate is swapped
+
+**At the end of each print.** With the changer on and a spare plate loaded, the approved swap moves are added to the end of the print's own file. The print finishes, stands still for five minutes while the camera takes its last look, and then the same file swaps the plate. The motors are still on, so the printer knows its position. The bed is not waited for. This happens whether the print is good or failed, and also when the camera is down: the job then reads as not looked at, and the part is in the basket. A spare counts as used once the file has run to its end, and the camera checks the new plate before anything prints on it. One case stops the file before its swap: the plate looks empty, so the part may hang on the print head.
+
+**By itself,** for a plate that no print took away, or after a paused print was stopped. The moves go to the idle printer directly, in short pieces with a look at the printer before each. (The printer accepts a file that holds only a swap and then never runs it.) The spare counts as used once the camera has seen the new plate.
+
+**When the printer has lost its position,** about 20 minutes after a print or after a power cut. Its own homing would press the nozzle down onto the part. So it lifts the head, finds X and Y, goes to the back left corner, and touches down there, but only if the camera shows that corner empty. Then the swap follows. No heat is used. If the corner is not empty, cannot be seen or was never taught, or an axis is not found, it stops and says so. Once anything has moved, a fault is never tried again by itself.
+
+A swap truly cannot be done when no spare plate is left, the printer shows an error, a part may hang on the print head, or the position is lost and that corner is covered.
 
 A job that arrives while Ariadne is in test mode stays a test. To print it after going live, send it again under a new number.
 
@@ -39,13 +49,14 @@ Live printing needs the detector; without it nothing prints. It is the trained m
 | --- | --- |
 | what looks like some loose strands | sends an alert, the print goes on |
 | a lot of them | pauses the print, once, and sends an alert |
-| a lot of them, and the pause did not take | counts the print as failed and stops: no swap, no next job |
-| the print has ended, and loose strands are on the plate or the part is not there | the same, although the printer says it finished |
-| the print has ended, but the light, camera or detector is down | waits and sends an alert: not printed, not failed, no swap, no next job |
-| loose strands on the plate right before a swap | no swap, stops |
+| paused, and they are still there on the next pass | stops the print, swaps the plate, and goes on with the next job |
+| the print has ended, and loose strands are on the plate | counts it as failed, although the printer says it finished; its plate goes into the basket |
+| the print has ended, and the plate looks empty | counts it as failed and stops, since the part may hang on the print head |
+| the print has ended, but the light, camera or detector is down | sends an alert; the plate goes, and the job reads as not looked at |
+| two failed prints in a row | stops, since it is probably the printer or the filament |
 | nothing, because the camera or detector is down | says that this print is not being watched, the print goes on |
 
-While a print is paused nothing else is sent, no swap and no next job. Resume it on the printer to go on, or stop it there: then Ariadne stops too until someone clears up and presses Resume. The detector knows strands. A part that comes loose in one piece but stays on the plate, or a poor surface, it does not see.
+A paused print is stopped only with the changer on, a spare plate loaded and the strands still in view. Otherwise it stays paused: resume it on the printer to go on, and Ariadne leaves it alone from then on. A print that is stopped on the printer stops Ariadne too, until someone presses Resume. The detector knows strands. A part that comes loose in one piece but stays on the plate, or a poor surface, it does not see.
 
 A part that stands on too small a foot is the usual reason a print comes loose, so that is checked before slicing (`footing` in `src/mesh.js`): a small foot gets a flat rim, one that cannot hold gets the job refused with the reason.
 
@@ -96,20 +107,27 @@ The printer, plate and picture entities create themselves over MQTT on the first
 2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament, one close to the plate's own color, and the smallest part you print). `ariadne plate snap check/occupied 12 15` takes one every 15 seconds while you move parts around.
 3. Take the plate off the bed and put 3 or more pictures of that in `check/missing`, in day and night light.
 4. `ariadne plate prove check`. One part or bare bed mistaken for a clear plate fails it, and live printing stays off until it passes.
+5. With the plate changer on, teach the corner where a lost position is found again: 3 or more pictures of the print head standing over the empty back left corner, `ariadne plate reference corner a.jpg b.jpg c.jpg --corners ...`, with the four corners drawn around that part of the plate only. They need no new proof. Until they are there, a lost position stops a swap.
 
 Pictures from the printer's own camera, with names starting `printer`, can be added the same way as a second view.
 
-### Try the detector on your own camera
+### Prove the detector on your own camera
 
-`ariadne doctor` shows what it sees now. `ariadne watch <picture...>` scores saved pictures: 0 is nothing loose, and the levels in `src/watch.js` start to matter at about 0.4. Put a handful of loose filament strands on the plate, take pictures with `ariadne plate snap`, and see that they score well above the empty plate. Until that has been seen, the detector is known to work on other people's cameras, not on yours.
+The detector works on other people's cameras. That says nothing about yours: on the first real failure here it saw nothing at all, because the plate was too small in the picture. So live printing stays off until it has told real loose strands from everything else through this camera.
+
+1. Put pictures of loose strands on this printer in `watch/strands` (5 or more). A real failed print is best; a handful of scrap filament on the plate will do.
+2. Put pictures with no loose strands in `watch/good` (10 or more): the empty plate, prints under way, and finished parts of all kinds.
+3. `ariadne watch prove watch`. It has to see the strands in three of four pictures, and none in any good one.
+
+`ariadne watch <picture...>` only shows the scores: 0 is nothing loose, and the levels in `src/watch.js` start to matter at about 0.4. A change to `src/watch.js`, or to where the plate is in the picture, asks for the proof again.
 
 ### Turn on the plate changer
 
-Chitu's free self-test for the A1 mini repeats the swap moves. Save its G-code on the server and run `deploy/setup.sh swap <file>`: it takes the moves out, refuses anything that heats, homes or leaves the printer's range, and saves the fingerprint. Watch the first swap in person. Then set `ARIADNE_CYCLER_ENABLED=true` and `ariadne plates <number>`.
+Chitu's free self-test for the A1 mini repeats the swap moves. Save its G-code on the server and run `deploy/setup.sh swap <file>`: it takes the moves out, refuses anything that heats, homes or leaves the printer's range, and saves the fingerprint. Watch the first swap in person, from a distance: whether the printer's Stop button halts moves that were sent directly has not been tried. Then put a soft basket in front, set `ARIADNE_CYCLER_ENABLED=true` and `ariadne plates <number>`.
 
 ## Not built
 
-Nothing puts plates back in the changer or loads filament. When the spare plates run out, jobs wait and say so.
+Nothing puts plates back in the changer, loads filament or empties the basket. When the spare plates run out, the last print stays on the printer, and jobs wait and say so. Ariadne is not told about hands in the printer: a waiting job can start within about two minutes of new plates or filament, so send nothing while you reload.
 
 ## Tests
 

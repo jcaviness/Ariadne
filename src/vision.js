@@ -194,7 +194,7 @@ export const cameraOf = (view) => view.split('-')[0];
 const atPlace = (results) => { const near = results.filter((r) => !r.away); return near.length ? near.reduce((a, b) => ((b.patch ?? 1) < (a.patch ?? 1) ? b : a)) : results[0]; };
 
 // Raised when the proof asks for more than it did, so an older proof no longer counts.
-const PROOF = 2;
+const PROOF = 2, CORNER = 'corner';
 
 export class PlateCheck {
   constructor(cfg, { grab } = {}) {
@@ -220,14 +220,19 @@ export class PlateCheck {
     this.setup.views[viewName] = v;
     const file = `${viewName}-clear-${v.refs.length + 1}.rgb`;
     this.store(file, img); v.refs.push(file); v.plates.push(plate);
-    this.setup.proven = false; this.save();
+    if (viewName !== CORNER) this.setup.proven = false;
+    this.save();
   }
 
-  places(camera) { return Object.keys(this.setup.views).filter((v) => cameraOf(v) === camera); }
-  get cameras() { return [...new Set(Object.keys(this.setup.views).map(cameraOf))]; }
+  // "corner" is no view of the plate: it is the spot where the nozzle may touch down to find a lost position, with the head above it.
+  get plates() { return Object.keys(this.setup.views).filter((v) => v !== CORNER); }
+  get corner() { return (this.setup.views[CORNER]?.refs.length || 0) >= 3; }
+  places(camera) { return this.plates.filter((v) => cameraOf(v) === camera); }
+  get cameras() { return [...new Set(this.plates.map(cameraOf))]; }
 
   // Where new empty pictures belong, from the plate's corners in the whole picture: a known place with room around them, or a new one.
   placeFor(camera, corners) {
+    if (camera === CORNER) { const box = this.setup.views[CORNER]?.box; return { view: CORNER, box, ...(corners && frameFor(corners, box)) }; }
     const places = this.places(camera);
     if (!corners) return { view: camera, box: this.setup.views[camera]?.box };
     for (const view of places) {
@@ -281,7 +286,19 @@ export class PlateCheck {
     return verdicts.length ? combine(verdicts) : offline;
   }
 
-  forgetLastPrint() { for (const view of Object.keys(this.setup.views)) rmSync(join(this.dir, `${view}-last-print.rgb`), { force: true }); }
+  // Every picture has to show the corner empty.
+  async lookAtCorner() {
+    const seen = [];
+    try {
+      for (let i = 0; i < this.cfg.camera.samples; i++) {
+        if (i) await new Promise((r) => setTimeout(r, this.cfg.camera.gapMs));
+        seen.push(this.judge(CORNER, await this.grab(CORNER, this.setup.views[CORNER].box)));
+      }
+    } catch (e) { return { verdict: 'unknown', why: e.message }; }
+    return combine(seen);
+  }
+
+  forgetLastPrint() { for (const view of this.plates) rmSync(join(this.dir, `${view}-last-print.rgb`), { force: true }); }
 
   // A picture for the dashboard. Never fails a run.
   async jpeg() {
@@ -295,7 +312,7 @@ export class PlateCheck {
   // True once every view has its picture. The caller waits until then.
   async rememberLastPrint() {
     let all = true;
-    for (const view of Object.keys(this.setup.views)) {
+    for (const view of this.plates) {
       try { this.store(`${view}-last-print.rgb`, await this.grab(view, this.setup.views[view].box)); } catch { all = false; }
     }
     return all;

@@ -11,15 +11,17 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 ## Fix something
 
 - Start with `node bin/ariadne.js doctor` and `node bin/ariadne.js status` on the server. Neither one heats or moves the printer.
-- `src/pipeline.js` holds every decision, `src/gate.js` the printer check, `src/vision.js` the plate check, `src/watch.js` the check for failed prints, `src/job.js` the job file rules, `src/status.js` the page that `STATUS.txt` shows.
+- `src/pipeline.js` holds every decision, `src/gate.js` the printer check, `src/vision.js` the plate check, `src/watch.js` the check for failed prints, `src/seen.js` the proof that it works with this camera, `src/moves.js` and `addSwap` in `src/gcode3mf.js` the plate swap, `src/job.js` the job file rules, `src/status.js` the page that `STATUS.txt` shows.
 - Run `npm test`. Add a test to `tests/pipeline.test.js` with each change to a decision.
-- `README.md` covers setup and teaching the plate.
+- `README.md` covers setup, teaching the plate and how a swap works. `ROADMAP.md` says what comes next, with an issue for each piece.
 
 ## Never
 
 - Never start a print, a swap or live mode as a test.
 - Never loosen the plate check to get a print going. When it calls an empty plate occupied, take more empty pictures in that light, add some as references, and run `plate prove` again.
 - Never raise the levels in `src/watch.js` to stop a warning. When it warns about good prints, save the picture and look at what it saw.
-- Never take the printer's word that a print worked: it also says "finished" when the part came loose. The camera has the last word (`ended` in `src/pipeline.js`), and nothing may skip it or the look for loose strands before a swap.
+- Never take the printer's word that a print worked: it also says "finished" when the part came loose. The camera has the last word (`ended` in `src/pipeline.js`), and nothing may skip that look or call a print good without it.
+- Never home the printer with a part on the plate. `FIND` in `src/moves.js` is the one way to find a lost position, and only after the camera has shown its corner empty.
+- Never call the check for failed prints working because it stays quiet on good prints. It works once `watch prove` passes on real strands.
 - Never run two copies against one printer.
 - Never put an address, serial number, user name, password or code in this repo. It is public.

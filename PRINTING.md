@@ -2,7 +2,7 @@
 
 For the AI that is asked "print me X". Do all of it yourself. The owner does not want to choose filament, name slots or relay errors.
 
-Ariadne is the program that prints. It has no AI in it: it checks a job, slices it, makes sure the plate is clear, prints, and swaps the plate when it has to. You design the part, choose the filament and read the answers.
+Ariadne is the program that prints. It has no AI in it: it checks a job, slices it, makes sure the plate is clear, prints, and swaps the plate afterwards. The part ends up in a basket. You design the part, choose the filament and read the answers.
 
 This page and `STATUS.txt` lie in the print folder, beside `Inbox`, `Sliced` and `Done`. Ariadne writes both. Do not edit them.
 
@@ -53,11 +53,13 @@ Look at `STATUS.txt` once, about five minutes later. Do not keep checking after 
 
 | The job's line says | What to do |
 |---|---|
-| waiting: next in line, or the printer is busy or warm | Nothing. It prints by itself. |
+| waiting: next in line, or the printer is busy | Nothing. It prints by itself. |
 | waiting: a slot is empty or holds something else | Choose again from what is loaded and send a new job that replaces this one. |
 | REFUSED | Fix the reason and send a new job that replaces this one. For `would come loose`, change the design, not the job file. |
 | printing, printed | Tell the owner in a line. |
-| FAILED | Do not send it again until the owner has looked at the printer. |
+| FAILED | Its plate is already in the basket. Change what caused it (a wider base, a brim, another filament) and send it once more under a new number. Failed twice: tell the owner. |
+| ended, but the camera could not look | Ask the owner to look in the basket. Do not send it again before that. |
+| anything, while `Ariadne is` says stopped | Tell the owner what `Needs a person` says. Nothing prints until then. |
 
 If the line `Needs a person` says something, pass it on in one line. Ariadne has already sent it to the owner's phone.
 

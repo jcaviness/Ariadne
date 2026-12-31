@@ -13,9 +13,7 @@ import { HomeAssistant, HomeAssistantWeb, discovery } from '../src/ha.js';
 import { decode } from '../src/vision.js';
 import { parseStl, checkMesh, footing } from '../src/mesh.js';
 import { toStl } from '../src/slicer.js';
-import { readZip } from '../src/zip.js';
-import { packGcode } from '../src/gcode3mf.js';
-import { config, tmp } from './helpers.js';
+import { config, tmp, packed } from './helpers.js';
 
 const on = process.env.ARIADNE_STANDINS === '1', opt = { skip: !on, timeout: 60000 };
 const dir = tmp(), SERIAL = 'ZZTESTSERIAL', CODE = 'zz-test-code', kids = [];
@@ -78,10 +76,28 @@ test('light: sent only when it is off, and believed only when the printer says s
   assert.equal(await new Printer(cfg()).light(), true); assert.deepEqual([got[1].command, got[1].led_node, got[1].led_mode], ['ledctrl', 'chamber_light', 'on']);
   assert.equal(await new Printer(cfg()).light(), false); assert.equal(got.length, 2); c.end();
 });
+test('stop: only our own print, running or paused, believed when the printer says so', opt, async () => {
+  const c = await Mqtt.connect({ host: '127.0.0.1', port: MQTTS, username: 'bblp', password: CODE, clientId: 'stopping-printer', tlsCheck: () => {} }), got = [];
+  let state = 'PAUSE';
+  c.on('message', (_t, p) => { const m = JSON.parse(p); if (m.print) { got.push(m.print.command); state = 'FAILED'; } c.publish(`device/${SERIAL}/report`, { print: { gcode_state: state, subtask_name: 'ours' } }); });
+  await c.subscribe(`device/${SERIAL}/request`);
+  assert.equal(await new Printer(cfg()).stop('other'), false); assert.deepEqual(got, []);
+  assert.equal(!!(await new Printer(cfg()).stop('ours')), true); assert.equal(await new Printer(cfg()).stop('ours'), false); assert.deepEqual(got, ['stop']); c.end();
+});
+test('moves: sent once to an idle printer, and not at all when the last check says no', opt, async () => {
+  const p = await fakePrinter(), one = new Printer(cfg()); let sent = 0;
+  const steps = [{ gcode: 'G28 X\n', ms: 100 }, { gcode: 'G1 X1\n', ms: 100, needs: 7 }], said = (print) => p.publish(`device/${SERIAL}/report`, { print });
+  assert.deepEqual(await one.moves(steps, { guard: () => 'no' }), { refused: 'no' }); assert.equal(p.got.filter((m) => m.print).length, 0);
+  assert.deepEqual(await one.moves(steps, { onSent: () => { sent++; } }), {}); await wait(200);
+  const cmds = () => p.got.filter((m) => m.print).map((m) => m.print); assert.equal(sent, 2); assert.deepEqual(cmds().map((c) => [c.command, c.param]), [['gcode_line', 'G28 X\n'], ['gcode_line', 'G1 X1\n']]);
+  // An error while a step runs: the next one never goes out.
+  const r = await one.moves([{ gcode: 'A\n', ms: 5000 }, { gcode: 'B\n', ms: 100 }], { onSent: () => said({ print_error: 5 }), guard: (s) => (s.error ? 'error' : null) });
+  assert.deepEqual(r, { refused: 'error' }); await wait(200); assert.equal(cmds().at(-1).param, 'A\n'); p.end();
+});
 test('upload and start: one file, one start command, right slot', opt, async () => {
   const files = {}, p = await fakePrinter(), srv = await ftpsServer(files);
   try {
-    const data = packGcode('G90\nG1 X1\n');
+    const data = packed('G90\nG1 X1\n');
     const r = await new Printer(cfg()).startJob({ name: 'zz.gcode.3mf', data, title: 'ariadne-zz', slot: 2 });
     const starts = p.got.filter((m) => m.print);
     assert.equal(r.confirmed, true); assert.equal(starts.length, 1);
@@ -163,5 +179,5 @@ test('picture decoding, and no camera address in the error', opt, async () => {
 test('the spinning top becomes a sound mesh', opt, async () => {
   const c = config(), work = tmp(); cpSync(new URL('./fixtures/spinning_top.scad', import.meta.url), join(work, 't.scad'));
   const m = checkMesh(parseStl(readFileSync(await toStl(join(work, 't.scad'), work, c))));
-  assert.equal(m.ok, true, JSON.stringify(m)); assert.equal(footing(parseStl(readFileSync(join(work, 'model.stl')))).hold, 'good', 'both of its pieces lie flat'); assert.ok(readZip(packGcode('G90')).has('Metadata/plate_1.gcode'));
+  assert.equal(m.ok, true, JSON.stringify(m)); assert.equal(footing(parseStl(readFileSync(join(work, 'model.stl')))).hold, 'good', 'both of its pieces lie flat');
 });

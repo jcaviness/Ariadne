@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readZip, writeZip } from './zip.js';
 
 const PLATE = 'Metadata/plate_1.gcode';
+const END = '; EXECUTABLE_BLOCK_END'; // the slicer writes this after the last line the printer runs
 const num = (re, t) => { const m = re.exec(t); return m ? Number(m[1]) : null; };
 
 function duration(text) {
@@ -35,6 +36,7 @@ export function inspectSliced(buf, { filament, nozzle }) {
   for (const [, s] of text.matchAll(/^M1[49]0\s[^;\n]*S(\d+)/gm)) if (+s > 80) { errors.push('bed temperature is too high'); break; }
   if (!/^G[0-3]\s[^;\n]*E-?[\d.]/m.test(text)) errors.push('sliced file prints nothing');
   if (!/^;=+ machine: A1 mini\b/m.test(text)) errors.push("sliced file does not start with the A1 mini's own steps");
+  if (!text.includes(`\n${END}`)) errors.push('sliced file has no known end, so a plate swap cannot follow it');
   const far = outside(text);
   if (far) errors.push(`sliced file moves ${far} outside the printer`);
   return {
@@ -103,14 +105,17 @@ export function extractSwap(text) {
 
 export const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
-// Wrap plain G-code the way the printer expects a sliced project.
-export function packGcode(gcode) {
-  const md5 = createHash('md5').update(gcode).digest('hex').toUpperCase();
-  return writeZip([
-    ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/><Default Extension="gcode" ContentType="text/x.gcode"/></Types>'],
-    ['_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>'],
-    ['3D/3dmodel.model', '<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources/><build/></model>'],
-    [PLATE, gcode], [`${PLATE}.md5`, md5],
-    ['Metadata/slice_info.config', '<?xml version="1.0" encoding="UTF-8"?>\n<config><plate><metadata key="index" value="1"/></plate></config>'],
-  ]);
+// Minutes a finished print stands still before its plate is swapped, so the camera can take its last look.
+export const REST_MIN = 5;
+
+// The approved swap moves, unchanged, at the end of a print's own file. The printer accepts a file that holds only a swap and then does
+// nothing (seen three times), but it does run its print to the last line, with the motors on and its position known.
+// While it rests, "minutes left" counts down to the swap: that is how a pass tells the rest from the printing and from the swap itself.
+export function addSwap(buf, swap) {
+  const zip = readZip(buf), text = zip.get(PLATE)().toString('utf8'), at = text.lastIndexOf(END);
+  if (at < 0 || (at > 0 && text[at - 1] !== '\n')) throw new Error('the end of the sliced file was not found');
+  const rest = Array.from({ length: REST_MIN }, (_, i) => `M73 P100 R${REST_MIN - i}\n${'M400 S10\n'.repeat(6)}`).join('');
+  const out = `${text.slice(0, at)}; Ariadne: rest, then swap the plate\nM400\n${rest}M73 P100 R0\n${swap.trimEnd()}\nM400\n${text.slice(at)}`;
+  const md5 = createHash('md5').update(out).digest('hex').toUpperCase();
+  return writeZip([...zip].map(([name, read]) => [name, name === PLATE ? out : name === `${PLATE}.md5` ? md5 : read()]));
 }

@@ -24,7 +24,8 @@ const WORDS = {
   dry_run_ok: () => 'accepted and sliced, but not printed, because it was sent as a test or while Ariadne is in test mode',
   printing: (j, at) => `printing${j.startedAt ? ` since ${at(j.startedAt)}` : ''}${j.minutes ? `, takes about ${j.minutes} minutes` : ''}`,
   done: (j, at) => `printed${j.finishedAt ? `, finished ${at(j.finishedAt)}` : ''}`,
-  failed: () => 'FAILED while printing. Do not send it again until the owner has looked.',
+  failed: (j) => `FAILED${j.why ? `: ${j.why}` : ' while printing'}. Change what caused it before you send it again under a new number.`,
+  unseen: () => 'ended, but the camera could not look before the plate was dumped, so nobody knows how it came out. The owner finds it in the basket.',
   withdrawn: () => 'withdrawn, its file was taken out of Inbox',
   replaced: () => 'replaced by a later job',
 };

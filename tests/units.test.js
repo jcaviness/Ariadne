@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync } from 'node:fs';
@@ -8,13 +9,15 @@ import { acquireLock } from '../src/util.js';
 import { parseStl, checkMesh, footing } from '../src/mesh.js';
 import { parseJob } from '../src/job.js';
 import { readZip, writeZip } from '../src/zip.js';
-import { inspectSliced, checkSwapGcode, extractSwap } from '../src/gcode3mf.js';
+import { inspectSliced, checkSwapGcode, extractSwap, addSwap, REST_MIN } from '../src/gcode3mf.js';
+import { swapSteps } from '../src/moves.js';
 import { parseOld, carryOver, fill } from '../deploy/adopt.mjs';
 import { parseNotice, apply, listen, neighbours, look } from '../deploy/find.mjs';
 import { buildSettings, flattenProfile, prepare, toStl, usable } from '../src/slicer.js';
 import { LocalStore, RcloneStore } from '../src/storage.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { discovery } from '../src/ha.js';
+import { proveWatch, watchProven } from '../src/seen.js';
 import { look as watchLook, strands, forget, total, watchBox, RULE } from '../src/watch.js';
 import { colorName } from '../src/status.js';
 import { normalize } from '../src/printer.js';
@@ -52,11 +55,11 @@ test('zip files round-trip and a cut file is refused', () => {
   assert.throws(() => readZip(z.subarray(0, z.length - 30)));
 });
 
-const head = '; printer_model = Bambu Lab A1 mini\n; nozzle_diameter = 0.4\n; filament_type = PLA\n; model printing time: 9m; total estimated time: 1h 5m 0s\n; total layer number: 40\n;===== machine: A1 mini =====\nM104 S220\nM140 S60\nG1 X10 E1\n';
+const head = '; printer_model = Bambu Lab A1 mini\n; nozzle_diameter = 0.4\n; filament_type = PLA\n; model printing time: 9m; total estimated time: 1h 5m 0s\n; total layer number: 40\n;===== machine: A1 mini =====\nM104 S220\nM140 S60\nG1 X10 E1\n; EXECUTABLE_BLOCK_END\n';
 const sliced = (t) => inspectSliced(writeZip([['Metadata/plate_1.gcode', t]]), { filament: 'PLA', nozzle: 0.4 });
 test('sliced files are checked', () => {
   const good = sliced(head); assert.deepEqual([good.ok, good.minutes, good.layers], [true, 65, 40]);
-  for (const [a, b, re] of [['A1 mini', 'P1S', /not the A1 mini/], [';===== machine: A1 mini', ';', /own steps/], ['G1 X10 E1', 'G1 X10 E1\nG1 X65 Y245 F12000', /moves Y outside/], ['= 0.4', '= 0.6', /nozzle size/], ['= PLA', '= ABS', /job needs PLA/], ['S220', 'S350', /nozzle temp/], ['S60', 'S110', /bed temp/], ['G1 X10 E1', '', /prints nothing/]]) assert.match(sliced(head.replace(a, b)).errors.join(), re);
+  for (const [a, b, re] of [['A1 mini', 'P1S', /not the A1 mini/], ['; EXECUTABLE_BLOCK_END', ';', /no known end/], [';===== machine: A1 mini', ';', /own steps/], ['G1 X10 E1', 'G1 X10 E1\nG1 X65 Y245 F12000', /moves Y outside/], ['= 0.4', '= 0.6', /nozzle size/], ['= PLA', '= ABS', /job needs PLA/], ['S220', 'S350', /nozzle temp/], ['S60', 'S110', /bed temp/], ['G1 X10 E1', '', /prints nothing/]]) assert.match(sliced(head.replace(a, b)).errors.join(), re);
   assert.equal(sliced(head + 'G91\nG1 Y-20\nG90\nG1 Z-1.01\nG1 X-13.5 Y180 Z180 ; Y999\n').ok, true);
   assert.equal(inspectSliced(Buffer.from('G28\n'), { filament: 'PLA', nozzle: 0.4 }).ok, false);
 });
@@ -119,6 +122,7 @@ test('nothing private is a default, and live needs everything', () => {
   const c = loadConfig({}); assert.equal(c.mode, 'dry_run'); assert.equal(c.cycler.enabled, false);
   assert.equal([c.printer.host, c.printer.serial, c.printer.accessCode, c.camera.url, c.mqtt.host].join(''), '');
   assert.deepEqual(liveProblems(c, { visionReady: false }).filter((x) => /failed print/.test(x)).length, 1); assert.equal(liveProblems(c, { visionReady: false }).length, 4);
+  c.watch.dir = 'w'; assert.deepEqual([true, false].map((watchReady) => liveProblems(c, { visionReady: true, watchReady }).filter((x) => /never been shown/.test(x)).length), [0, 1]);
   assert.throws(() => loadConfig({ ARIADNE_MODE: 'yolo' }));
 });
 
@@ -262,4 +266,36 @@ test('such a part is refused with the reason, or gets a brim, before the slicer 
   const brim = async (rings, job) => { await assert.rejects(prepare({ ...JOB, ...job }, stl(rings), work, c), /could not start/); const p = JSON.parse(readFileSync(join(work, 'process.json'), 'utf8')); return [p.brim_type, p.brim_width]; };
   assert.deepEqual(await brim([[5, 0], [5, 100]], { brim: 'none' }), ['outer_only', '8']); assert.deepEqual(await brim(TIPPY, { supports: 'auto' }), ['outer_only', '8']);
   assert.notEqual((await brim([[20, 0], [20, 30]], {}))[0], 'outer_only');
+});
+
+test('a print gets a rest and then the approved swap, right before its own last line, and nothing else changes', () => {
+  const swap = 'G90\nG1 Z180\n', body = `${head}; EXECUTABLE_BLOCK_END\n; CONFIG_BLOCK_START\n`, file = writeZip([['3D/x.model', 'm'], ['Metadata/plate_1.gcode', body], ['Metadata/plate_1.gcode.md5', 'OLD']]);
+  const z = readZip(addSwap(file, swap)), text = z.get('Metadata/plate_1.gcode')().toString(), at = body.lastIndexOf('; EXECUTABLE_BLOCK_END');
+  assert.ok(text.startsWith(body.slice(0, at)) && text.endsWith(`M73 P100 R0\n${swap}M400\n${body.slice(at)}`)); assert.equal(z.get('3D/x.model')().toString(), 'm');
+  const mid = text.slice(at, text.lastIndexOf('M73 P100 R0')), left = [...mid.matchAll(/^M73 P100 R(\d)$/gm)].map((m) => +m[1]);
+  assert.deepEqual(left, [5, 4, 3, 2, 1]); assert.equal([...mid.matchAll(/^M400 S10$/gm)].length, REST_MIN * 6); assert.ok(!/^G[0-3]\b/m.test(mid));
+  assert.equal(z.get('Metadata/plate_1.gcode.md5')().toString(), createHash('md5').update(text).digest('hex').toUpperCase());
+  assert.throws(() => addSwap(writeZip([['Metadata/plate_1.gcode', 'G1 X1\n']]), swap), /end of the sliced file/);
+});
+test('a print stopped on purpose is not a fault', () => {
+  assert.equal(normalize({ print_error: 0x0300400c }).error, 0); assert.notEqual(normalize({ print_error: 0x0300400d }).error, 0);
+});
+
+test('the swap goes out in short pieces that each say how to move, with time enough for the moves', () => {
+  const text = `G90\n${Array.from({ length: 5 }, (_, i) => `G1 X${i % 2 ? 100 : 0} F6000 ; there and back\nG1 Z${10 + i} F600`).join('\n')}\nG91\nG1 Y-10\nG1 Y-20 F3000\nG4 P2000\n`, steps = swapSteps(text, 4);
+  assert.ok(steps.every((s) => s.gcode.split('\n').filter(Boolean).length <= 7 && s.gcode.endsWith('M400\n') && s.needs === 7 && s.swap));
+  assert.deepEqual(steps.map((s) => s.gcode.split('\n').slice(0, 2)), [['G90', 'G90'], ['G90', 'G1 F6000'], ['G90', 'G1 F6000'], ['G91', 'G1 F600']]);
+  const all = steps.flatMap((s, i) => s.gcode.trim().split('\n').slice(i ? 2 : 1, -1)); assert.deepEqual(all, text.split('\n').map((l) => l.replace(/ *;.*/, '')).filter(Boolean));
+  assert.ok(steps[0].ms > 4000 + 2000 && steps[3].ms > 4000 + 2400);
+});
+
+test('the watch counts only once it told real strands from everything else with this camera', () => {
+  const cfg = config({}), box = [0.2, 0.1, 0.5], set = (s, g) => [...s.map((score) => ({ label: 'strands', score })), ...g.map((score) => ({ label: 'good', score }))], none = Array(10).fill(0);
+  const p = (s, g) => proveWatch(cfg, box, set(s, g));
+  assert.equal(watchProven(cfg, box), false);
+  assert.match(p([0, 0, 0, 0, 0], none).problems[0], /only 0 of 5/, 'blind, as it was on the first real failure'); assert.equal(watchProven(cfg, box), false);
+  assert.equal(p([1.3, 0.9, 0.5, 0.27, 1], none).ok, true); assert.equal(watchProven(cfg, box), true);
+  assert.equal(watchProven(cfg, [0.3, 0.1, 0.5]), false, 'another part of the picture');
+  assert.match(p([1, 1, 1, 1, 1], [...none, 0.5]).problems[0], /1 of 11 pictures that have none/); assert.equal(watchProven(cfg, box), false, 'a failed proof takes the old one away');
+  assert.equal(p([1, 1, 1], none).ok, false); assert.equal(p([1, 1, 1, 1, 1], [0, 0]).ok, false);
 });

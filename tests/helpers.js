@@ -2,12 +2,14 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
+import { writeZip } from '../src/zip.js';
 import { W, H, PX } from '../src/vision.js';
 
 export const tmp = () => mkdtempSync(join(tmpdir(), 'ariadne-'));
 export const config = (env = {}) => loadConfig({ ARIADNE_STATE_DIR: tmp(), ARIADNE_CAMERA_GAP_MS: '0', ARIADNE_CAMERA_LIGHT_MS: '0', HOME: tmp(), ...env });
 export const JOB = { job_id: 'ZZ-test-001', part_name: 'test', source_file: 'part.stl', mode: 'lan_dev_direct', filament: { type: 'PLA' }, ams_lite: { target_slot: 1 } };
 export const IDLE = { state: 'IDLE', idle: true, job: '', progress: 0, remainingMin: 0, bedC: 24, nozzleC: 25, nozzleMm: 0.4, error: 0, seriousHms: 0, homed: true, sdcard: true, trays: [{ slot: 1, type: 'PLA' }] };
+export const packed = (gcode) => writeZip([['Metadata/plate_1.gcode', gcode]]);
 export const PLATE = [[0.3, 0.35], [0.7, 0.35], [0.75, 0.85], [0.25, 0.85]];
 
 // A drawn camera picture: a textured room, a dark plate with grain, and an optional part on it.

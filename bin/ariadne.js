@@ -8,6 +8,7 @@ import { loadEnv } from '../src/envfile.js';
 import { Pipeline } from '../src/pipeline.js';
 import { PlateCheck, decode, snap } from '../src/vision.js';
 import { Detector, SIZE, watchBox } from '../src/watch.js';
+import { proveWatch, watchProven } from '../src/seen.js';
 import { Printer } from '../src/printer.js';
 import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
@@ -21,9 +22,11 @@ const HELP = `ariadne tick                       one pass (the timer runs this)
 ariadne doctor                     what works and what is still missing; sends nothing that moves or heats
 ariadne plate snap <folder> [count] [seconds]  save pictures from the plate camera in a folder on this machine, that far apart
 ariadne plate reference <view> <picture...> [--corners x,y x,y x,y x,y]
+                                   view: plate, printer, or corner (the empty spot where a lost position is found again)
 ariadne plate prove <folder>       folder has clear/, occupied/ and missing/ (no plate on the bed), file names start with the view name
 ariadne plate check                look at the plate now
 ariadne watch <picture...>         how much loose plastic the spaghetti check sees in saved pictures; 0 is none
+ariadne watch prove <folder>       folder has strands/ (pictures of loose strands on this printer) and good/ (everything else it may see)
 ariadne plates <0-10>              spare plates in the changer
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
 ariadne swapfrom <file>            print the swap moves found in the maker's self-test G-code
@@ -35,8 +38,9 @@ let plate; // read after the lock is held, so it is never out of date
 const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: (memory) => openHa(cfg, memory) });
 const PIC = /\.(jpe?g|png|bmp)$/i;
 
+const plateBox = () => plate.setup.views.plate?.box;
 const lightOn = async () => { if (await new Printer(cfg.printer).light()) await new Promise((r) => setTimeout(r, cfg.camera.lightMs)); };
-const loose = async (detector, from) => detector.score(await decode(from, { box: watchBox(plate.setup.views.plate?.box), size: [SIZE, SIZE] }));
+const loose = async (detector, from) => detector.score(await decode(from, { box: watchBox(plateBox()), size: [SIZE, SIZE] }));
 
 async function doctor() {
   let bad = 0;
@@ -48,10 +52,10 @@ async function doctor() {
   await step('model converter', async () => { await run(cfg.slicer.openscad, ['--version'], { timeoutMs: 20000 }); });
   await step('slicer', async () => { await run(cfg.slicer.bin, ['--help'], { timeoutMs: 60000 }); });
   await step('slicer profiles', async () => { for (const type of ['PLA', 'PETG']) buildSettings(cfg.slicer.profilesDir, { filament: { type } }); });
-  await step('printer', async () => { must(cfg.printer.host && cfg.printer.serial && cfg.printer.accessCode, 'address, serial or access code not set'); const s = await new Printer(cfg.printer).status(); return `${s.state}, nozzle ${s.nozzleMm}, slots ${s.trays.map((t) => t.type || 'empty').join('/')}, position ${s.homed ? 'known' : 'not known'}`; });
+  await step('printer', async () => { must(cfg.printer.host && cfg.printer.serial && cfg.printer.accessCode, 'address, serial or access code not set'); const s = await new Printer(cfg.printer).status(); return `${s.state}, nozzle ${s.nozzleMm}, slots ${s.trays.map((t) => t.type || 'empty').join('/')}, position ${s.homed ? 'known' : `not known${plate.corner ? '' : ', and no empty corner taught to find it in'}`}`; });
   await step('plate camera', async () => { must(cfg.camera.url, 'address not set'); await decode(cfg.camera.url); });
   await step('plate check', async () => { must(plate.ready, 'not proven on real pictures yet'); await lightOn(); const r = await plate.check(); return `${r.verdict} (${r.why})`; });
-  await step('spaghetti check', async () => { must(cfg.watch.dir, 'switched off'); must(cfg.camera.url, 'no camera'); return `sees ${(await loose(new Detector(cfg.watch.dir), cfg.camera.url)).toFixed(2)} right now, 0 is nothing loose`; });
+  await step('spaghetti check', async () => { must(cfg.watch.dir, 'switched off'); must(cfg.camera.url, 'no camera'); const now = (await loose(new Detector(cfg.watch.dir), cfg.camera.url)).toFixed(2); must(watchProven(cfg, plateBox()), `it runs, but was never shown to see loose strands with this camera, so it may miss a failed print (sees ${now} right now)`); return `proven on real strands, sees ${now} right now, 0 is nothing loose`; });
   await step('plate changer', async () => {
     must(cfg.cycler.enabled, 'switched off'); must(existsSync(cfg.cycler.gcodeFile), 'swap file missing');
     const t = readFileSync(cfg.cycler.gcodeFile, 'utf8'), c = checkSwapGcode(t);
@@ -59,7 +63,7 @@ async function doctor() {
   });
   await step('Home Assistant', async () => { const ha = openHa(cfg, {}); must(ha, 'address not set'); await ha.test(); });
   console.log(`mode  ${cfg.mode}`);
-  for (const p of liveProblems(cfg, { visionReady: plate.ready })) console.log(`blocks live printing: ${p}`);
+  for (const p of liveProblems(cfg, { visionReady: plate.ready, watchReady: watchProven(cfg, plateBox()) })) console.log(`blocks live printing: ${p}`);
   return bad ? 1 : 0;
 }
 
@@ -68,10 +72,10 @@ async function plateCommand() {
     const cut = rest.indexOf('--corners'), files = rest.slice(1, cut < 0 ? undefined : cut);
     const corners = cut < 0 ? undefined : rest.slice(cut + 1).map((c) => c.split(',').map(Number));
     if (corners && (corners.length !== 4 || corners.flat().some((v) => !(v >= 0 && v <= 1)))) throw new Error('give four corners as x,y between 0 and 1');
-    if (!files.length || !['plate', 'printer'].includes(rest[0])) throw new Error('usage: plate reference <plate|printer> <picture...>');
+    if (!files.length || !['plate', 'printer', 'corner'].includes(rest[0])) throw new Error('usage: plate reference <plate|printer|corner> <picture...>');
     const at = plate.placeFor(rest[0], corners);
     for (const f of files) plate.addReference(at.view, await decode(f, { box: at.box }), at.plate, at.box);
-    console.log(`${files.length} reference pictures added. Run "plate prove" next.`);
+    console.log(`${files.length} reference pictures added.${rest[0] === 'corner' ? '' : ' Run "plate prove" next.'}`);
   } else if (sub === 'prove') {
     const samples = [];
     for (const label of ['clear', 'occupied', 'missing']) for (const f of existsSync(join(rest[0], label)) ? readdirSync(join(rest[0], label)).filter((x) => PIC.test(x)) : []) {
@@ -105,9 +109,19 @@ async function main() {
   if (!['tick', 'doctor', 'plate', 'plates', 'watch', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
   if (cmd === 'plate' && sub === 'snap') return await plateCommand(); // only reads the camera, so it never holds up a print
   if (cmd === 'watch') {
-    if (!cfg.watch.dir || !sub) throw new Error(sub ? 'the spaghetti check is switched off; run deploy/setup.sh watch' : 'usage: watch <picture...>');
+    if (!cfg.watch.dir || !sub) throw new Error(sub ? 'the spaghetti check is switched off; run deploy/setup.sh watch' : 'usage: watch <picture...> or watch prove <folder>');
     plate = new PlateCheck(cfg);
     const d = new Detector(cfg.watch.dir);
+    if (sub === 'prove') {
+      if (!rest[0]) throw new Error('usage: watch prove <folder>');
+      const samples = [];
+      for (const label of ['strands', 'good']) for (const f of existsSync(join(rest[0], label)) ? readdirSync(join(rest[0], label)).filter((x) => PIC.test(x)) : []) {
+        const score = await loose(d, join(rest[0], label, f)); samples.push({ label, score }); console.log(`${label.padEnd(8)} ${score.toFixed(2)}  ${f}`);
+      }
+      const r = proveWatch(cfg, plateBox(), samples);
+      console.log(r.ok ? `The check for failed prints is proven: it saw the strands in ${r.seen} of ${r.of} pictures, and none where there are none.` : `Not proven: ${r.problems.join('; ')}`);
+      return r.ok ? 0 : 1;
+    }
     for (const f of [sub, ...rest]) console.log(`${(await loose(d, f)).toFixed(2)}  ${f}`);
     return 0;
   }

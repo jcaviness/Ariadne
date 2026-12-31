@@ -39,7 +39,6 @@ export function loadConfig(env = process.env) {
       enabled: bool(env.ARIADNE_CYCLER_ENABLED, false),
       gcodeFile: env.ARIADNE_CYCLER_GCODE || '',
       gcodeSha256: (env.ARIADNE_CYCLER_GCODE_SHA256 || '').toLowerCase(),
-      timeoutMin: num(env.ARIADNE_CYCLER_TIMEOUT_MIN, 10),
     },
     slicer: {
       bin: env.ARIADNE_SLICER_BIN || 'orca-slicer',
@@ -47,7 +46,7 @@ export function loadConfig(env = process.env) {
       openscad: env.ARIADNE_OPENSCAD_BIN || 'openscad',
       timeoutMs: num(env.ARIADNE_SLICER_TIMEOUT_MS, 600000),
     },
-    limits: { nozzle: num(env.ARIADNE_NOZZLE_MM, 0.4), bedCoolC: num(env.ARIADNE_BED_COOL_C, 35) },
+    limits: { nozzle: num(env.ARIADNE_NOZZLE_MM, 0.4) },
     mqtt: {
       host: env.ARIADNE_HA_MQTT_HOST || '', port: num(env.ARIADNE_HA_MQTT_PORT, 1883),
       username: env.ARIADNE_HA_MQTT_USER || '', password: env.ARIADNE_HA_MQTT_PASSWORD || '',
@@ -58,11 +57,12 @@ export function loadConfig(env = process.env) {
 }
 
 // What still blocks live printing, in plain words. Empty means nothing does.
-export function liveProblems(cfg, { visionReady }) {
+export function liveProblems(cfg, { visionReady, watchReady }) {
   const p = [];
   if (!cfg.printer.host || !cfg.printer.serial || !cfg.printer.accessCode) p.push('printer address, serial or access code is missing');
   if (!cfg.camera.url) p.push('plate camera address is missing');
   if (!cfg.watch.dir) p.push('nothing watches for a failed print yet; run deploy/setup.sh watch');
+  else if (!watchReady) p.push('the check for failed prints has never been shown to see loose strands with this camera; run "ariadne watch prove"');
   if (!visionReady) p.push('plate check has not been proven on real pictures');
   return p;
 }

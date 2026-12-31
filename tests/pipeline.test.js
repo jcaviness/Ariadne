@@ -5,62 +5,137 @@ import { join } from 'node:path';
 import { Pipeline } from '../src/pipeline.js';
 import { LocalStore } from '../src/storage.js';
 import { sha256 } from '../src/gcode3mf.js';
+import { readZip, writeZip } from '../src/zip.js';
 import { config, tmp, JOB, IDLE } from './helpers.js';
 
 const SWAP = 'G90\nG1 Z180 F600\nG1 X-10 F3000\nG1 Y180 F3000\nG1 Y0 F3000\n';
 
 // A pretend printer that records every start command.
-function rig({ verdicts = ['clear'], status = {}, live = true, cycler = true, proven = true, job = {}, plates = 3, watched = true } = {}) {
+function rig({ verdicts = ['clear'], status = {}, live = true, cycler = true, proven = true, seen = true, job = {}, plates = 3, watched = true } = {}) {
   const dir = tmp(), swap = join(dir, 'swap.gcode');
   writeFileSync(swap, SWAP);
   const cfg = config({ ARIADNE_MODE: live ? 'live' : 'dry_run', ARIADNE_PRINTER_HOST: 'p', ARIADNE_PRINTER_SERIAL: 's', ARIADNE_PRINTER_ACCESS_CODE: 'x', ARIADNE_CAMERA_URL: 'rtsp://c', ARIADNE_WATCH_DIR: watched ? 'w' : '', ARIADNE_WATCH_GAP_MS: '0', ARIADNE_CYCLER_ENABLED: String(cycler), ARIADNE_CYCLER_GCODE: swap, ARIADNE_CYCLER_GCODE_SHA256: sha256(SWAP) });
-  const r = { cfg, dir, clock: 1e12, now: { ...IDLE, ...status }, starts: [], checks: 0, verdicts, startError: null, swap, lights: 0, loose: 0, pauses: 0, looks: 0, ends: 0 };
+  const r = { cfg, dir, clock: 1e12, now: { ...IDLE, ...status }, starts: [], steps: [], checks: 0, verdicts, startError: null, swap, lights: 0, loose: 0, pauses: 0, stops: 0, looks: 0, ends: 0, corners: 0 };
   r.store = new LocalStore(dir);
   writeFileSync(join(dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, ...job })); writeFileSync(join(dir, 'Inbox', 'part.stl'), 'x');
   r.detector = { open: async () => { if (r.noDetector) throw new Error('the detector is broken'); }, score: async () => { if (r.noDetector) throw new Error('the detector is broken'); r.looks++; return r.loose; } };
   r.printer = {
     light: async () => { r.lights++; if (r.dark) throw new Error('no light'); return true; },
     pause: async (title) => { if (r.now.job !== title) return false; r.pauses++; if (r.pauseFails) return false; r.now = { ...r.now, state: 'PAUSE' }; return true; },
+    stop: async (title) => { if (r.now.job !== title) return false; r.stops++; if (r.stopFails) return false; r.now = { ...r.now, state: 'FAILED', idle: true }; return true; },
+    // Finds X and Y after the first step and Z after the third, like the real one. r.at[n] changes its status right before step n.
+    moves: async (steps, o) => {
+      for (const [n, step] of steps.entries()) {
+        if (n && r.now.homed === false) r.now.known = n >= 3 ? 7 : 3;
+        Object.assign(r.now, r.at?.[n]);
+        const why = await o.guard(r.later || r.now, step); if (why) return { refused: why };
+        o.onSent(step); r.steps.push(step.gcode); if (step.swap) r.starts.push({ gcode: step.gcode });
+      }
+      if (r.lostLine) throw new Error('The connection to the printer was lost');
+      return {};
+    },
     status: async () => { if (!r.now) throw new Error('offline'); return r.now; },
-    startJob: async (o) => { if (r.startError === 'before') throw new Error('no'); const why = o.guard(r.later || r.now); if (why) return { refused: why }; o.onSent(); if (r.startError === 'after') throw new Error('lost'); r.starts.push(o); r.now = { ...r.now, state: 'RUNNING', idle: false, job: o.title }; return { confirmed: true }; },
+    startJob: async (o) => { if (r.startError === 'before') throw new Error('no'); const why = o.guard(r.later || r.now); if (why) return { refused: why }; o.onSent(); if (r.startError === 'after') throw new Error('lost'); r.starts.push(o); r.now = { ...r.now, state: 'RUNNING', idle: false, job: o.title, progress: 0, remainingMin: 30 }; return { confirmed: true }; },
   };
-  r.plate = { ready: proven, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberLastPrint: async () => { if (r.noPicture) return false; r.plate.remembered++; return true; }, check: async ({ useLastPrint } = {}) => {
+  r.plate = { ready: proven, corner: true, lookAtCorner: async () => { r.corners++; return { verdict: r.cornerSeen || 'clear', why: 'test' }; }, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberLastPrint: async () => { if (r.noPicture) return false; r.plate.remembered++; return true; }, check: async ({ useLastPrint } = {}) => {
     // The look at a finished print, which has its part on the plate unless r.end says otherwise.
-    if (useLastPrint === false && !/-swap-/.test(r.now.job)) { r.ends++; return { verdict: r.end || 'occupied', why: 'test' }; }
+    if (useLastPrint === false && r.make().state.active?.type === 'print') { r.ends++; return { verdict: r.end || 'occupied', why: 'test' }; }
     return { verdict: r.verdicts[Math.min(r.checks++, r.verdicts.length - 1)], why: 'test' };
   } };
-  r.make = () => new Pipeline(cfg, { store: r.store, printer: r.printer, plate: r.plate, detector: r.detector, frame: async () => Buffer.alloc(3), now: () => r.clock, prepareJob: async (j, _s, work) => { if (r.refuse?.(j)) return { ok: false, stage: 'mesh', errors: ['mesh is not watertight'] }; const file = join(work, 'out.3mf'); writeFileSync(file, 'sliced'); return { ok: true, errors: [], file, sliced: { minutes: 30 } }; } });
+  r.make = () => new Pipeline(cfg, { store: r.store, printer: r.printer, plate: r.plate, detector: r.detector, watchReady: () => seen, frame: async () => Buffer.alloc(3), now: () => r.clock, prepareJob: async (j, _s, work) => { if (r.refuse?.(j)) return { ok: false, stage: 'mesh', errors: ['mesh is not watertight'] }; const file = join(work, 'out.3mf'); writeFileSync(file, writeZip([['Metadata/plate_1.gcode', 'G1 X1 E1\n; EXECUTABLE_BLOCK_END\n']])); return { ok: true, errors: [], file, sliced: { minutes: 30 } }; } });
   r.make().setPlates(plates);
   r.tick = async (min = 2) => { r.clock += min * 60000; return r.make().tick(); };
+  // The print is over and rests before the plate swap in its own file.
+  r.rest = (min = 5) => { r.now = { ...r.now, progress: 100, remainingMin: min }; };
   r.finish = (state = 'FINISH') => { r.now = { ...r.now, state, idle: true }; };
   r.send = (name, o, body) => { writeFileSync(join(dir, 'Inbox', `${name}.json`), body ?? JSON.stringify({ ...JOB, job_id: name, ...o })); };
   r.page = () => readFileSync(join(dir, 'STATUS.txt'), 'utf8');
   r.line = (id) => r.page().split('\n').find((l) => l.startsWith(id));
-  r.kinds = () => r.starts.map((s) => (s.tray === false ? 'swap' : 'print'));
+  r.kinds = () => r.starts.map((s) => (s.gcode ? 'swap' : 'print'));
   return r;
 }
 
+const gcode = (r, i = -1) => readZip(r.starts.at(i).data).get('Metadata/plate_1.gcode')().toString();
+const phase = (t, id = JOB.job_id) => t.state.jobs[id].phase;
+
 test('clear plate prints with no tap, then files the job away', async () => {
-  const r = rig(); await r.tick();
-  assert.deepEqual(r.kinds(), ['print']); assert.equal(r.starts[0].slot, 1);
+  const r = rig({ plates: 0 }); await r.tick();
+  assert.deepEqual(r.kinds(), ['print']); assert.equal(r.starts[0].slot, 1); assert.ok(!gcode(r).includes('G1 Y180'), 'no spare plate, so no swap at the end');
   await r.tick(); assert.equal(r.starts.length, 1);
   r.finish(); const t = await r.tick();
-  assert.equal(t.state.jobs[JOB.job_id].phase, 'done'); assert.equal(r.plate.remembered, 1);
+  assert.equal(phase(t), 'done'); assert.equal(r.plate.remembered, 1);
   assert.deepEqual(readdirSync(join(r.dir, 'Inbox')), []); assert.equal(readdirSync(join(r.dir, 'Done')).length, 2);
   await r.tick(); assert.equal(r.starts.length, 1);
 });
+
+// The plate swap that rides at the end of a print's own file.
+const underway = async (o) => { const r = rig(o); await r.tick(); r.send('ZZ-2'); for (let i = 0; i < 3; i++) await r.tick(); assert.deepEqual(r.kinds(), ['print']); return r; };
+test('a print takes its own plate away, and the next job prints on the new one', async () => {
+  const r = await underway(); assert.ok(gcode(r).includes(SWAP)); assert.equal(r.make().state.plates, 3, 'not counted before it is seen');
+  await r.tick(); r.rest(); let t = await r.tick(); assert.equal(r.ends, 1); assert.equal(phase(t), 'printing'); assert.equal(t.state.plates, 3);
+  r.rest(1); await r.tick(); assert.equal(r.ends, 1, 'looked once');
+  r.finish(); t = await r.tick(); assert.equal(phase(t), 'done'); assert.equal(t.state.plates, 2); assert.deepEqual(r.kinds(), ['print', 'print']); assert.equal(t.state.alert, ''); assert.equal(r.plate.remembered, 0);
+});
+test('a failed print goes into the basket too, and the next job prints', async () => {
+  const r = await underway(); r.rest(); r.loose = 3; await r.tick(); r.loose = 0; r.finish(); const t = await r.tick();
+  assert.equal(phase(t), 'failed'); assert.match(r.line(JOB.job_id), /FAILED: loose strands/); assert.equal(t.state.hold, null); assert.equal(t.state.plates, 2); assert.deepEqual(r.kinds(), ['print', 'print']);
+});
+test('two failed prints in a row stop everything', async () => {
+  const r = await underway(); r.send('ZZ-3'); let t;
+  for (let i = 0; i < 2; i++) { t = await r.tick(); r.rest(); r.loose = 3; await r.tick(); r.loose = 0; r.finish(); t = await r.tick(); }
+  assert.match(t.state.alert, /2 prints in a row failed/); await r.tick(); assert.equal(r.starts.length, 2);
+  const g = await underway(); g.send('ZZ-3'); await g.tick(); g.rest(); g.loose = 3; await g.tick(); g.loose = 0; g.finish(); await g.tick(); g.rest(); await g.tick(); g.finish(); t = await g.tick(); assert.equal(t.state.failures, 0, 'a good one in between'); assert.equal(g.starts.length, 3);
+});
+for (const broken of ['noDetector', 'dark']) test(`the camera cannot take its last look (${broken}): the plate goes, and nobody claims it printed`, async () => {
+  const r = await underway(); r.rest(); r[broken] = true; let t = await r.tick(); assert.match(t.state.alert, /cannot check how it came out/); r.finish(); t = await r.tick();
+  assert.equal(phase(t), 'unseen'); assert.match(r.line(JOB.job_id), /nobody knows how it came out/); assert.match(t.state.alert, /before the camera could look/); assert.equal(t.state.plates, 2);
+  if (broken === 'dark') { t = await r.tick(); assert.match(t.state.alert, /camera cannot check the new one/); assert.equal(r.starts.length, 1); }
+  r[broken] = false; await r.tick(); assert.equal(r.starts.length, 2); assert.equal(r.make().state.plates, 2, 'counted once');
+});
+test('the part is gone, so it may hang on the print head: the file is stopped before its swap', async () => {
+  const r = await underway(); r.rest(); r.end = 'clear'; r.stopFails = true; let t = await r.tick(); assert.match(t.state.alert, /did not confirm it/);
+  r.stopFails = false; r.rest(3); await r.tick(); assert.equal(r.stops, 2); assert.equal(r.now.state, 'FAILED'); for (let i = 0; i < 4; i++) t = await r.tick();
+  assert.equal(phase(t), 'failed'); assert.match(t.state.alert, /plate looks empty/); assert.deepEqual(r.kinds(), ['print']); assert.equal(t.state.plates, 3);
+});
+for (const second of ['occupied', 'unknown']) test(`the plate after the swap in a print is ${second}: stop`, async () => {
+  const r = await underway({ verdicts: ['clear', second] }); r.rest(); await r.tick(); r.finish(); let t = await r.tick();
+  assert.match(t.state.alert, /new plate did not pass the check/); await r.tick(); t = await r.tick(); assert.deepEqual(r.kinds(), ['print']); assert.equal(t.state.plates, 2);
+});
+test('a paused mess is stopped and its plate dumped', async () => {
+  const r = await underway(); r.loose = 3; await r.tick(); assert.equal(r.now.state, 'PAUSE');
+  await r.tick(); assert.equal(r.stops, 1); r.loose = 0; await r.tick(); assert.deepEqual(r.kinds(), ['print', 'swap']); assert.ok(r.starts[1].gcode.includes(SWAP)); assert.equal(r.corners, 0, 'position known, nothing to find');
+  let t = await r.tick(1); assert.equal(phase(t), 'failed'); assert.equal(t.state.plates, 3, 'the moves may still be going on');
+  t = await r.tick(4); assert.equal(t.state.plates, 2); assert.deepEqual(r.kinds(), ['print', 'swap', 'print']);
+});
+test('a paused print is only stopped when the mess is still there, and never after someone carried on', async () => {
+  const r = await underway(); r.loose = 3; await r.tick(); r.loose = 0; let t = await r.tick(); assert.equal(r.stops, 0); assert.match(t.state.alert, /paused this print/);
+  r.now.state = 'RUNNING'; await r.tick(); r.now.state = 'PAUSE'; r.loose = 3; await r.tick(); assert.equal(r.stops, 0);
+  const o = await underway({ plates: 0 }); o.loose = 3; await o.tick(); await o.tick(); assert.equal(o.stops, 0, 'no spare plate to go on with');
+});
+for (const [name, o, re] of [['the printer shows an error', { error: 5 }, /shows an error/]]) test(`no dump after a stop when ${name}`, async () => {
+  const r = await underway(); r.loose = 3; await r.tick(); await r.tick(); Object.assign(r.now, o); let t; for (let i = 0; i < 3; i++) t = await r.tick();
+  assert.deepEqual(r.kinds(), ['print']); assert.match(t.state.alert, /its plate is still on the printer/); assert.match(t.state.alert, re);
+});
+test('nothing moves after a stop once Ariadne is back in test mode', async () => {
+  const r = await underway(); r.loose = 3; await r.tick(); await r.tick(); r.cfg.mode = 'dry_run'; const t = await r.tick(); assert.deepEqual(r.kinds(), ['print']); assert.match(t.state.alert, /test mode/);
+});
+test('a sliced file without the known end is not printed', async () => {
+  const r = rig(), p = r.make(); p.prepareJob = async (_j, _s, work) => { const file = join(work, 'out.3mf'); writeFileSync(file, writeZip([['Metadata/plate_1.gcode', 'G1 X1 E1\n']])); return { ok: true, errors: [], file, sliced: { minutes: 30 } }; };
+  const t = await p.tick(); assert.deepEqual(r.starts, []); assert.match(t.state.alert, /end of the sliced file was not found/);
+});
+
+// A swap by itself, for something on the plate that no print took away.
 test('plate not clear: swap once, look again, print on the new plate', async () => {
   const r = rig({ verdicts: ['occupied', 'occupied', 'clear'] });
   await r.tick(); assert.deepEqual(r.kinds(), []);
   await r.tick(); assert.deepEqual(r.kinds(), ['swap']);
-  await r.tick(); assert.equal(r.starts.length, 1);
-  r.finish(); const t = await r.tick();
-  assert.deepEqual(r.kinds(), ['swap', 'print']); assert.equal(t.state.plates, 2);
+  let t = await r.tick(); assert.equal(r.starts.length, 1); assert.equal(t.state.plates, 3);
+  t = await r.tick(); assert.deepEqual(r.kinds(), ['swap', 'print']); assert.equal(t.state.plates, 2);
 });
 for (const second of ['occupied', 'unknown']) test(`new plate ${second}: stop, never swap again`, async () => {
   const r = rig({ verdicts: ['occupied', 'occupied', second] });
-  await r.tick(); await r.tick(); r.finish(); const t = await r.tick();
-  assert.match(t.state.alert, /new plate did not pass/); await r.tick(); await r.tick();
+  await r.tick(); await r.tick(); const t = await r.tick(5);
+  assert.match(t.state.alert, /new plate did not pass/); assert.equal(t.state.plates, 3); await r.tick(5); await r.tick(5);
   assert.deepEqual(r.kinds(), ['swap']);
 });
 test('camera unsure: no print, no swap, alert', async () => {
@@ -70,18 +145,36 @@ test('camera unsure: no print, no swap, alert', async () => {
 });
 test('the printer light comes on before the plate is looked at; without it nothing prints, swaps or is remembered', async () => {
   const r = rig({ verdicts: ['occupied'] }), order = [], { light } = r.printer, { check } = r.plate;
-  r.printer.light = async () => { order.push('light'); return light(); }; r.plate.check = async () => { order.push('look'); return check(); };
+  r.printer.light = async () => { order.push('light'); return light(); }; r.plate.check = async (o) => { order.push('look'); return check(o); };
   await r.tick(); assert.deepEqual(order, ['light', 'look']);
   r.dark = true; let t; for (let i = 0; i < 4; i++) t = await r.tick();
   assert.deepEqual(r.starts, []); assert.equal(r.checks, 1); assert.match(t.state.alert, /light could not be confirmed on/); assert.match(r.line(JOB.job_id), /light could not be confirmed on/);
-  const p = rig(); await p.tick(); p.send('ZZ-2'); await p.tick(); p.dark = true; p.finish(); await p.tick(); await p.tick(); assert.equal(p.plate.remembered, 0); assert.deepEqual(p.kinds(), ['print']);
+  const p = rig({ plates: 0 }); await p.tick(); p.send('ZZ-2'); await p.tick(); p.dark = true; p.finish(); await p.tick(); await p.tick(); assert.equal(p.plate.remembered, 0); assert.deepEqual(p.kinds(), ['print']);
   p.dark = false; await p.tick(); assert.equal(p.plate.remembered, 1); assert.deepEqual(p.kinds(), ['print', 'print']);
+});
+// Position lost, as about 20 minutes after a print, with something on the plate.
+const lost = async (o = {}, tweak = {}) => { const r = rig({ verdicts: ['occupied', 'occupied', 'clear'], status: { homed: false }, ...o }); Object.assign(r, tweak); if (tweak.noCorner) r.plate.corner = false; let t; for (let i = 0; i < 3; i++) t = await r.tick(); return { r, t }; };
+test('a lost position is found again in the empty corner, then the plate is swapped', async () => {
+  const { r } = await lost(); assert.equal(r.corners, 1); assert.equal(r.steps.length, 5); assert.match(r.steps[2], /^G28 Z P0 T300/); assert.deepEqual(r.kinds(), ['swap']);
+  r.now.homed = true; await r.tick(4); const t = await r.tick(); assert.deepEqual(r.kinds(), ['swap', 'print']); assert.equal(t.state.plates, 2);
+  const d = await underway(); d.loose = 3; await d.tick(); await d.tick(); d.now.homed = false; d.loose = 0; await d.tick(); assert.deepEqual(d.kinds(), ['print', 'swap'], 'a failed print too');
+});
+test('the printer lost its position and no empty corner was ever shown: nothing moves', async () => {
+  const { r, t } = await lost({ verdicts: ['occupied'] }, { noCorner: true }); assert.deepEqual(r.steps, []); assert.match(t.state.alert, /never shown the empty corner/); assert.equal(t.state.hold, null);
+});
+for (const [name, tweak, sent, re] of [['something is in the corner', { cornerSeen: 'occupied' }, 2, /does not show the corner empty/], ['the camera cannot tell about the corner', { cornerSeen: 'unknown' }, 2, /does not show the corner empty/],
+  ['X and Y were not found', { at: { 1: { known: 0 } } }, 1, /did not find its position/], ['Z was not found', { at: { 3: { known: 3 } } }, 3, /did not find its position/], ['the printer shows an error on the way', { at: { 2: { error: 5 } } }, 2, /shows an error/]]) test(`finding the position stops for good when ${name}`, async () => {
+  const { r } = await lost({}, tweak); let t; for (let i = 0; i < 4; i++) t = await r.tick();
+  assert.equal(r.steps.length, sent); assert.deepEqual(r.starts, []); assert.match(t.state.alert, re); assert.ok(t.state.hold); assert.equal(t.state.plates, 3);
+});
+test('a line lost during the swap is a stop, and the swap is never sent again', async () => {
+  const { r } = await lost({ status: {} }, { lostLine: true }); let t; for (let i = 0; i < 4; i++) t = await r.tick(5); assert.deepEqual(r.kinds(), ['swap']); assert.match(t.state.alert, /stopped partway/);
 });
 test('one glimpse of something is not enough to dump a plate', async () => {
   const r = rig({ verdicts: ['occupied', 'clear'] }); await r.tick(); await r.tick();
   assert.deepEqual(r.kinds(), ['print']);
 });
-const noSwap = { 'no plates left': [{ plates: 0 }, /no spare plates/], 'changer off': [{ cycler: false }, /not switched on/], 'position unknown': [{ status: { homed: false } }, /lost its position/] };
+const noSwap = { 'no plates left': [{ plates: 0 }, /no spare plates/], 'changer off': [{ cycler: false }, /not switched on/] };
 for (const [name, [o, re]] of Object.entries(noSwap)) test(`no swap: ${name}`, async () => {
   const r = rig({ verdicts: ['occupied'], ...o }); await r.tick(); await r.tick(); const t = await r.tick();
   assert.deepEqual(r.starts, []); assert.match(t.state.alert, re);
@@ -90,7 +183,7 @@ test('no swap with a file that was changed', async () => {
   const r = rig({ verdicts: ['occupied'] }); writeFileSync(r.swap, SWAP + 'G28\n'); await r.tick(); await r.tick(); const t = await r.tick();
   assert.deepEqual(r.starts, []); assert.match(t.state.alert, /not the approved one/);
 });
-const notReady = { running: { state: 'RUNNING', idle: false }, paused: { state: 'PAUSE', idle: false }, 'warm bed': { bedC: 50 }, 'wrong nozzle': { nozzleMm: 0.6 }, 'wrong filament': { trays: [{ slot: 1, type: 'PETG' }] }, 'empty slot': { trays: [] }, error: { error: 5 }, warning: { seriousHms: 1 }, 'no card': { sdcard: false } };
+const notReady = { running: { state: 'RUNNING', idle: false }, paused: { state: 'PAUSE', idle: false }, 'wrong nozzle': { nozzleMm: 0.6 }, 'wrong filament': { trays: [{ slot: 1, type: 'PETG' }] }, 'empty slot': { trays: [] }, error: { error: 5 }, warning: { seriousHms: 1 }, 'no card': { sdcard: false } };
 for (const [name, status] of Object.entries(notReady)) test(`printer not ready (${name}): nothing is sent, not even a swap`, async () => {
   const r = rig({ status, verdicts: ['occupied'] }); await r.tick(); await r.tick(); await r.tick();
   assert.deepEqual(r.starts, []);
@@ -109,13 +202,9 @@ test('upload that keeps failing stops after three tries', async () => {
   const r = rig(); r.startError = 'before'; let t; for (let i = 0; i < 4; i++) t = await r.tick();
   assert.match(t.state.alert, /three times/);
 });
-test('failed print and failed swap stop everything until Resume', async () => {
+test('a print that the printer itself ended stops everything until Resume', async () => {
   const a = rig(); await a.tick(); a.finish('FAILED'); let t = await a.tick(); assert.match(t.state.alert, /did not finish/);
-  const b = rig({ verdicts: ['occupied'] }); await b.tick(); await b.tick(); b.finish('FAILED'); t = await b.tick();
-  assert.match(t.state.alert, /swap did not finish/); await b.tick(); assert.equal(b.starts.length, 1);
-});
-test('swap that takes too long stops', async () => {
-  const r = rig({ verdicts: ['occupied'] }); await r.tick(); await r.tick(); const t = await r.tick(20); assert.match(t.state.alert, /too long/);
+  assert.equal(phase(t), 'failed'); await a.tick(); assert.deepEqual(a.kinds(), ['print']);
 });
 test('sliced file changed on disk is refused', async () => {
   const r = rig({ verdicts: ['unknown', 'clear'] }); await r.tick(); writeFileSync(join(r.cfg.stateDir, 'jobs', JOB.job_id, 'out.3mf'), 'other');
@@ -125,7 +214,7 @@ test('bad job files are refused', async () => {
   for (const job of [{ source_file: '../../etc/passwd' }, { job_id: '../x' }, { ams_lite: { target_slot: 9 } }, { mode: 'cloud' }]) { const r = rig({ job }); await r.tick(); const t = await r.tick(25); assert.deepEqual(r.starts, []); assert.match(t.state.alert, /rejected/); }
 });
 test('Resume with nothing stopped leaves a running print alone', async () => {
-  const r = rig(); await r.tick(); r.make().resume(); const t = await r.tick();
+  const r = rig({ plates: 0 }); await r.tick(); r.make().resume(); const t = await r.tick();
   assert.equal(t.state.jobs[JOB.job_id].phase, 'printing'); assert.ok(t.state.active);
   r.finish(); assert.equal((await r.tick()).state.jobs[JOB.job_id].phase, 'done');
 });
@@ -134,7 +223,7 @@ test('the job is on record as printing before the start command goes out', async
   await p.tick(); assert.equal(saved.jobs[JOB.job_id].phase, 'printing'); assert.ok(saved.active); assert.equal(saved.needPicture, true);
 });
 test('a printer that changed while the file was sent gets no start command', async () => {
-  for (const [later, verdict, why] of [[{ bedC: 60 }, 'clear', /bed is still warm/], [{ trays: [] }, 'clear', /slot 1 is empty/], [{ homed: false }, 'occupied', /lost its position/]]) {
+  for (const [later, verdict, why] of [[{ trays: [] }, 'clear', /slot 1 is empty/]]) {
     const r = rig({ verdicts: [verdict] }); r.later = { ...r.now, ...later }; await r.tick(); const t = await r.tick();
     assert.deepEqual(r.starts, []); assert.match(t.state.alert, why); assert.equal(t.state.plates, 3); assert.equal(t.state.active, null);
   }
@@ -181,7 +270,7 @@ test('the board gets status words its printing card understands', async () => {
 });
 
 // Watching for a failed print.
-const printing = async (o) => { const r = rig(o); await r.tick(); assert.deepEqual(r.kinds(), ['print']); await r.tick(); await r.tick(); await r.tick(); return r; };
+const printing = async (o) => { const r = rig({ plates: 0, ...o }); await r.tick(); assert.deepEqual(r.kinds(), ['print']); await r.tick(); await r.tick(); await r.tick(); return r; };
 test('nothing prints or swaps live without a working spaghetti check', async () => {
   for (const verdicts of [['clear'], ['occupied']]) {
     const off = rig({ watched: false, verdicts }); await off.tick(); let t = await off.tick(); assert.deepEqual(off.starts, []); assert.match(t.state.alert, /nothing watches for a failed print/);
@@ -222,12 +311,7 @@ test('a print the watch wanted to pause has failed, also when the last picture l
 for (const broken of ['noDetector', 'dark']) test(`a finished print waits for its last look (${broken}): not printed, not failed, nothing follows`, async () => {
   const r = await printing({ verdicts: ['clear', 'occupied'] }); r.send('ZZ-2'); await r.tick(); r[broken] = true; r.finish(); let t; for (let i = 0; i < 4; i++) t = await r.tick();
   assert.equal(t.state.jobs[JOB.job_id].phase, 'printing'); assert.match(t.state.alert, /has ended, but the camera cannot check how it came out/); assert.deepEqual(r.kinds(), ['print']);
-  r[broken] = false; await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); await r.tick(); assert.deepEqual(r.kinds(), ['print', 'swap']);
-});
-test('no swap on top of loose strands, and none when nobody can look for them', async () => {
-  const r = rig({ verdicts: ['occupied'] }); r.loose = 2; await r.tick(); let t; for (let i = 0; i < 4; i++) t = await r.tick(); assert.deepEqual(r.starts, []); assert.match(t.state.alert, /^Stopped: loose strands are on the plate, so a swap could pull them/); assert.equal(t.state.plates, 3);
-  const s = rig({ verdicts: ['occupied'] }), { score } = s.detector; s.detector.score = async () => { throw new Error('no picture'); }; for (let i = 0; i < 4; i++) t = await s.tick(); assert.deepEqual(s.starts, []); assert.match(t.state.alert, /cannot check it for loose strands \(no picture\)/);
-  s.detector.score = score; for (let i = 0; i < 3; i++) await s.tick(); assert.equal(s.kinds()[0], 'swap');
+  r[broken] = false; await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); r.make().setPlates(3); await r.tick(); assert.deepEqual(r.kinds(), ['print', 'swap'], 'plates were loaded');
 });
 test('a failed print does not change what the watch calls usual', async () => {
   const r = await printing(); const { usual, seen } = r.make().state.watch.before; r.loose = 3; r.pauseFails = true; await r.tick(); r.finish(); const t = await r.tick(); assert.deepEqual([t.state.watch.usual, t.state.watch.seen], [usual, seen]);
@@ -250,7 +334,7 @@ test('every job gets a plain answer', async () => {
   await r.tick();
   assert.match(r.line(JOB.job_id), /printing since .*takes about 30 minutes/); assert.match(r.line('ZZ-2'), /waiting: next in line/);
   assert.match(r.line('ZZ-4'), /gone\.stl is not in Inbox/); assert.match(r.line('bad-'), /REFUSED: job file is not valid JSON/); assert.match(r.line('ZZ-6'), /REFUSED: mesh is not watertight/);
-  r.finish(); await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); assert.match(r.line('ZZ-2'), /printing/);
+  r.rest(); await r.tick(); r.finish(); await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); assert.match(r.line('ZZ-2'), /printing/);
   r.finish('FAILED'); await r.tick(); assert.match(r.line('ZZ-2'), /FAILED/); assert.match(r.page(), /Ariadne is: stopped/);
 });
 test('no plates left is on the status page too', async () => {
@@ -278,4 +362,8 @@ test('a printing job cannot be replaced, and a job file taken out of Inbox takes
 });
 test('a status page that cannot be written stops nothing', async () => {
   const r = rig(); r.store.page = async () => { throw new Error('Drive'); }; await r.tick(); assert.deepEqual(r.kinds(), ['print']);
+});
+
+test('no live print while the watch has never seen strands with this camera', async () => {
+  const r = rig({ seen: false }); await r.tick(); const t = await r.tick(); assert.deepEqual(r.starts, []); assert.match(t.state.alert, /never been shown to see loose strands/);
 });

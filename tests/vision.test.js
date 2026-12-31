@@ -109,3 +109,11 @@ test('a bed place too far for the first cut gets its own, and the camera answers
   const cut = samples().map(({ img, ...s }, i) => ({ ...s, imgs: i % 2 ? { plate: img, 'plate-2': other } : { plate: other, 'plate-2': img } }));
   assert.equal(c.prove(cut).ok, true); assert.equal(c.ready, true);
 });
+
+test('the corner where the position is found again: its own pictures, no part of the plate check', async () => {
+  const at = [[0.3, 0.35], [0.5, 0.35], [0.5, 0.6], [0.28, 0.6]]; let now = scene({ seed: 9 }); const seen = [], p = setUp((v) => { seen.push(v); return now; }); p.prove(samples());
+  assert.equal(p.corner, false); const { view: name, plate, box } = p.placeFor('corner', at); for (const s of [2, 3, 4]) p.addReference(name, scene({ seed: s }), PLATE, undefined);
+  assert.ok(plate && box); assert.equal(p.corner, true); assert.equal(p.ready, true, 'the proof of the plate check stands'); assert.deepEqual(p.cameras, ['plate']);
+  assert.equal((await p.lookAtCorner()).verdict, 'clear'); now = scene({ seed: 9, part: part() }); assert.equal((await p.lookAtCorner()).verdict, 'occupied'); now = scene({ light: 0.1 }); assert.equal((await p.lookAtCorner()).verdict, 'unknown');
+  seen.length = 0; now = scene({ seed: 9 }); await p.check(); await p.rememberLastPrint(); assert.ok(seen.length && seen.every((v) => v === 'plate'));
+});
