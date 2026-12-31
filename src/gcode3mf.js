@@ -12,7 +12,9 @@ function duration(text) {
   return s ? Math.round(s / 60) : null;
 }
 
-// Last look at the sliced file before it can reach the printer: right printer, right nozzle, right filament, one plate, sane heat.
+const TRAVEL = { X: [-15, 190], Y: [-5, 190], Z: [0, 186] };
+
+// Last look at the sliced file before it can reach the printer: right printer, right nozzle, right filament, one plate, sane heat, inside the printer.
 export function inspectSliced(buf, { filament, nozzle }) {
   const errors = [];
   let text;
@@ -32,15 +34,28 @@ export function inspectSliced(buf, { filament, nozzle }) {
   for (const [, s] of text.matchAll(/^M10[49]\s[^;\n]*S(\d+)/gm)) if (+s > 300) { errors.push('nozzle temperature is too high'); break; }
   for (const [, s] of text.matchAll(/^M1[49]0\s[^;\n]*S(\d+)/gm)) if (+s > 80) { errors.push('bed temperature is too high'); break; }
   if (!/^G[0-3]\s[^;\n]*E-?[\d.]/m.test(text)) errors.push('sliced file prints nothing');
+  if (!/^;=+ machine: A1 mini\b/m.test(text)) errors.push("sliced file does not start with the A1 mini's own steps");
+  const far = outside(text);
+  if (far) errors.push(`sliced file moves ${far} outside the printer`);
   return {
     ok: !errors.length, errors, minutes: duration(text), layers: num(/total layer number:\s*(\d+)/i, text),
     grams: num(/total filament (?:used|weight)[^=:]*\[g\]\s*[:=]\s*([\d.]+)/i, text),
   };
 }
 
+// The first absolute move that leaves the A1 mini, if any. The vendor's start steps press the nozzle 1 mm below zero to clean it.
+function outside(text) {
+  let relative = false;
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/;.*/, '').trim();
+    if (/^G9[01]\b/.test(line)) relative = line.startsWith('G91');
+    else if (!relative && /^G[0-3]\s/.test(line)) for (const [, l, v] of line.matchAll(/([XYZ])(-?[\d.]+)/g)) if (+v < (l === 'Z' ? -2 : TRAVEL[l][0]) || +v > TRAVEL[l][1]) return l;
+  }
+  return null;
+}
+
 // The swap file comes from the maker of the plate cycler. It is refused if it could heat, extrude, home, move the origin or leave the
 // printer's travel. Relative moves are added up; one that starts from an unknown place is refused.
-const TRAVEL = { X: [-15, 190], Y: [-5, 190], Z: [0, 186] };
 export function checkSwapGcode(text) {
   const errors = [], pos = {};
   let moves = 0, relative = false;

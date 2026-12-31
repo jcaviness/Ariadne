@@ -22,7 +22,7 @@ A systemd timer runs `ariadne tick` every two minutes.
 | unsure, dark, camera moved or offline | nothing; it waits and sends an alert |
 | still not clear after a swap | stops until someone presses Resume |
 
-The printer is checked again right before a start command goes out. It never swaps while a print is running or paused, with a warm bed, with no plates left, with a changed swap file, or when the printer has lost its position. Homing onto a finished part would crash the nozzle, so that last one always needs a person.
+The printer is checked again right before a start command goes out. It never swaps while a print is running or paused, with a warm bed, with no plates left, with a changed swap file, or when the printer has lost its position. Ariadne's prints end with the motors on and the bed fully forward, so a swap can follow; a power cut or a print started some other way loses the position. Homing onto a finished part would crash the nozzle, so that last one always needs a person.
 
 A job that arrives while Ariadne is in test mode stays a test. To print it after going live, send it again under a new number.
 
@@ -70,7 +70,7 @@ The printer, plate and picture entities create themselves over MQTT on the first
 
 ### Teach it the plate
 
-1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the whole picture, 0 to 1. The check then zooms in on the plate. The bed slides, so take empty pictures wherever it comes to rest (after power-on, a print and a swap) and give each its own corners. The light matters too: when an empty plate reads as occupied, add empty pictures in that light. Anywhere else reads as unknown and nothing prints.
+1. `ariadne plate snap <folder> 3` saves pictures from the plate camera. Take at least 3 of the empty plate in day and night light: `ariadne plate reference plate a.jpg b.jpg c.jpg --corners x,y x,y x,y x,y`. Corners are fractions of the whole picture, 0 to 1. The check then zooms in on the plate. The bed slides, so take empty pictures wherever it comes to rest and give each its own corners: where a finished print leaves it (always the same place), and where the plate changer leaves it. A place too far from the first gets its own cut of the picture by itself. The light matters too: when an empty plate reads as occupied, add empty pictures in that light. Anywhere else reads as unknown and nothing prints.
 2. Put other pictures in `check/clear` (5 or more) and `check/occupied` (10 or more, with the darkest filament, one close to the plate's own color, and the smallest part you print). `ariadne plate snap check/occupied 12 15` takes one every 15 seconds while you move parts around.
 3. Take the plate off the bed and put 3 or more pictures of that in `check/missing`, in day and night light.
 4. `ariadne plate prove check`. One part or bare bed mistaken for a clear plate fails it, and live printing stays off until it passes.

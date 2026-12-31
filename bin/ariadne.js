@@ -5,7 +5,7 @@ import { acquireLock, run, log } from '../src/util.js';
 import { loadConfig, liveProblems } from '../src/config.js';
 import { loadEnv } from '../src/envfile.js';
 import { Pipeline } from '../src/pipeline.js';
-import { PlateCheck, decode, frameFor, snap } from '../src/vision.js';
+import { PlateCheck, decode, snap } from '../src/vision.js';
 import { Printer } from '../src/printer.js';
 import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
@@ -59,14 +59,17 @@ async function plateCommand() {
     const corners = cut < 0 ? undefined : rest.slice(cut + 1).map((c) => c.split(',').map(Number));
     if (corners && (corners.length !== 4 || corners.flat().some((v) => !(v >= 0 && v <= 1)))) throw new Error('give four corners as x,y between 0 and 1');
     if (!files.length || !['plate', 'printer'].includes(rest[0])) throw new Error('usage: plate reference <plate|printer> <picture...>');
-    const known = plate.setup.views[rest[0]], at = corners ? frameFor(corners, known?.box) : { box: known?.box };
-    for (const f of files) plate.addReference(rest[0], await decode(f, { box: at.box }), at.plate, at.box);
+    const at = plate.placeFor(rest[0], corners);
+    for (const f of files) plate.addReference(at.view, await decode(f, { box: at.box }), at.plate, at.box);
     console.log(`${files.length} reference pictures added. Run "plate prove" next.`);
   } else if (sub === 'prove') {
     const samples = [];
     for (const label of ['clear', 'occupied', 'missing']) for (const f of existsSync(join(rest[0], label)) ? readdirSync(join(rest[0], label)).filter((x) => PIC.test(x)) : []) {
       const view = f.startsWith('printer') ? 'printer' : 'plate';
-      samples.push({ name: f, label, view, img: await decode(join(rest[0], label, f), { box: plate.setup.views[view]?.box }) });
+      const imgs = {};
+      for (const v of plate.places(view)) imgs[v] = await decode(join(rest[0], label, f), { box: plate.setup.views[v].box });
+      if (!plate.places(view).length) throw new Error(`no empty-plate pictures for the ${view} camera yet; run "plate reference" first`);
+      samples.push({ name: f, label, view, imgs });
     }
     const r = plate.prove(samples);
     for (const x of r.report) console.log(`${x.label.padEnd(9)} read as ${x.verdict.padEnd(9)} ${x.name}  ${x.why}`);

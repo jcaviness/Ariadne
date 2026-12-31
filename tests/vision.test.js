@@ -93,3 +93,19 @@ test('each empty picture can carry its own corners, for a bed that slides', () =
   assert.deepEqual(c.setup.views.plate.plates, [lower, PLATE]); assert.deepEqual(c.setup.views.plate.box, [0.1, 0.1, 0.5]);
   assert.throws(() => new PlateCheck(config(), { grab: async () => scene() }).addReference('plate', scene()), /corners/);
 });
+test('a bed place too far for the first cut gets its own, and the camera answers from where the bed stands', async () => {
+  const far = PLATE.map(([x, y]) => [x * 0.3 + 0.1, y * 0.3]), near = PLATE.map(([x, y]) => [x * 0.3 + 0.35, y * 0.3 + 0.5]);
+  let now; const c = new PlateCheck(config(), { grab: async (v) => now[v] });
+  const one = c.placeFor('plate', near); assert.equal(one.view, 'plate');
+  refs.forEach((r) => c.addReference(one.view, r, PLATE, one.box));
+  assert.equal(c.placeFor('plate', near.map(([x, y]) => [x, y + 0.02])).view, 'plate');
+  const two = c.placeFor('plate', far); assert.equal(two.view, 'plate-2'); assert.notDeepEqual(two.box, one.box);
+  refs.forEach((r) => c.addReference(two.view, r, PLATE, two.box));
+  const empty = scene({ seed: 9 }), full = scene({ seed: 9, part: part() }), other = scene({ seed: 9, shift: 14 });
+  for (const [a, b, want] of [[empty, other, 'clear'], [other, empty, 'clear'], [full, other, 'occupied'], [other, full, 'occupied'], [other, other, 'unknown'], [scene({ light: 0.1 }), other, 'unknown']]) {
+    now = { plate: a, 'plate-2': b }; assert.equal((await c.check({ useLastPrint: false })).verdict, want);
+  }
+  now = { plate: full, 'plate-2': other }; assert.equal(await c.rememberLastPrint(), true);
+  const cut = samples().map(({ img, ...s }, i) => ({ ...s, imgs: i % 2 ? { plate: img, 'plate-2': other } : { plate: other, 'plate-2': img } }));
+  assert.equal(c.prove(cut).ok, true); assert.equal(c.ready, true);
+});

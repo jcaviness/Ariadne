@@ -50,6 +50,13 @@ jobs:
           test -z "$(comm -23 "$RUNNER_TEMP/before" "$RUNNER_TEMP/after")"
           while read -r u pid; do test "$(systemctl show -p MainPID --value "$u")" = "$pid" || { echo "$u restarted"; exit 1; }; done < "$RUNNER_TEMP/units"
       - run: deploy/setup.sh trial
+      - name: The real sliced file uses the A1 mini's own moves and ends where a plate swap can start
+        run: |
+          G="$RUNNER_TEMP/top.gcode"; unzip -p "$(ls /tmp/tmp.*/jobs/Sliced/ZZ-TEST-TOP.gcode.3mf | head -1)" Metadata/plate_1.gcode > "$G"
+          sed '/^; CONFIG_BLOCK_START/,/^; CONFIG_BLOCK_END/d' "$G" > "$G.moves"; tail -60 "$G.moves"
+          grep -q '^;=* machine: A1 mini' "$G.moves"
+          tac "$G.moves" | sed '/^G1 X-13 Y180/q' > "$G.end"; grep -q '^G1 X-13 Y180' "$G.end"; ! grep -qE '^ *(M18|M84|G[0-3] .*[XYZ])' <(sed '$d' "$G.end" | grep -v '^G1 Z-1 F600')
+          tail -80 "$G.moves" | grep -E '^ *G1 Z' | tail -1 | grep -q 'Z180'
       - name: The timer runs in test mode, settings are private, a second install keeps them
         run: |
           F=~/.config/ariadne/ariadne.env

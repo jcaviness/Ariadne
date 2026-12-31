@@ -16,7 +16,9 @@ export function pickProfile(job) {
   throw new Error(`no print settings for ${job.filament.type}`);
 }
 
-// The slicer's command line does not follow "inherits", so a bare vendor profile loses most settings. Flatten the chain first.
+// The slicer's command line follows neither "inherits" nor "include", so a bare vendor profile loses most settings. The A1 mini's own start,
+// end and filament moves come in by "include"; without them a bigger printer's moves are used. Same order as the slicer: parents, included parts, own.
+const META = ['name', 'type', 'from', 'inherits', 'include', 'instantiation', 'setting_id'];
 export function flattenProfile(dir, kind, name) {
   const folder = join(dir, kind), index = new Map();
   for (const f of readdirSync(folder, { recursive: true })) {
@@ -24,15 +26,22 @@ export function flattenProfile(dir, kind, name) {
     const j = JSON.parse(readFileSync(join(folder, String(f)), 'utf8'));
     if (j.name) index.set(j.name, j);
   }
-  const chain = [];
-  for (let n = name; n; n = index.get(n).inherits) {
+  const flat = (n, depth = 0) => {
     if (!index.has(n)) throw new Error(`slicer profile not found: ${n}`);
-    if (chain.length > 20) throw new Error('slicer profiles inherit in a loop');
-    chain.unshift(index.get(n));
-  }
-  const out = Object.assign({}, ...chain);
-  delete out.inherits; delete out.instantiation; delete out.setting_id;
-  return { ...out, name, from: 'system' };
+    if (depth > 20) throw new Error('slicer profiles inherit in a loop');
+    const own = index.get(n), out = own.inherits ? flat(own.inherits, depth + 1) : {};
+    for (const part of [own.include || []].flat()) Object.assign(out, flat(part, depth + 1));
+    for (const [k, v] of Object.entries(own)) if (!META.includes(k)) out[k] = v;
+    return out;
+  };
+  return { ...flat(name), type: kind, name, from: 'system' };
+}
+
+// The vendor's last moves switch the motors off, after which a plate swap would not know where the printer is, and lift the head by the
+// height of the part. Keep the motors on and always lift to the top, so the plate camera sees the same scene after every print.
+export function restAfterPrint(end) {
+  return end.replace(/^[ \t]*M(?:18|84)\b.*$/gm, '; motors stay on, so a plate swap can follow')
+    .replace(/\{if \(max_layer_z \+ 100\.0\) < 180\}[\s\S]*?\{else\}([\s\S]*?)\{endif\}/, (_, top) => top.trim());
 }
 
 export function buildSettings(dir, job) {
@@ -43,6 +52,7 @@ export function buildSettings(dir, job) {
   // Relative extrusion needs a reset every layer, or the slicer stops with return code -51.
   const before = String(machine.before_layer_change_gcode || '');
   if (!/G92 E0/.test(before)) machine.before_layer_change_gcode = `${before}${before && !before.endsWith('\n') ? '\n' : ''}G92 E0\n`;
+  if (machine.machine_end_gcode) machine.machine_end_gcode = restAfterPrint(String(machine.machine_end_gcode));
   if (job.layer_height_mm) proc.layer_height = String(job.layer_height_mm);
   if (job.infill_pct !== undefined) proc.sparse_infill_density = `${job.infill_pct}%`;
   proc.enable_support = job.supports && job.supports !== 'none' ? '1' : '0';

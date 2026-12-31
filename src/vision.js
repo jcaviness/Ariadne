@@ -156,13 +156,17 @@ function largestPatch(a, b, px, gain = gains(a, b, px)) {
 // The bed slides, so each reference picture may carry its own corners (view.plates); view.plate is the default.
 export function judge(frame, view, refs, lastPrint = null) {
   const f = blur(frame), at = refs.map((r, i) => ({ r: blur(r), ...regions(view.plates?.[i] || view.plate) }));
-  const seen = stats(f, at[0].plate);
-  if (seen.mean < LIMITS.minMean || seen.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
-  if (stats(f, at[0].around).sd < LIMITS.minSpread) return { verdict: 'unknown', why: 'picture has no detail' };
+  // Asked at the place that fits best, or at the first one when none fits.
+  const poor = (x) => {
+    const seen = stats(f, x.plate);
+    if (seen.mean < LIMITS.minMean || seen.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
+    return stats(f, x.around).sd < LIMITS.minSpread ? { verdict: 'unknown', why: 'picture has no detail' } : null;
+  };
   const posed = at.map((x) => ({ ...x, pose: correlation(f, x.r, x.around), bed: stats(x.r, x.front).sd < LIMITS.minSpread ? 1 : correlation(f, x.r, x.front) }))
     .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => ({ ...x, patch: largestPatch(f, x.r, x.plate) }));
-  if (!posed.length) return { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' };
-  const best = posed.reduce((a, b) => (b.patch < a.patch ? b : a)), { patch, plate, around } = best;
+  if (!posed.length) return { away: true, ...(poor(at[0]) || { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' }) };
+  const best = posed.reduce((a, b) => (b.patch < a.patch ? b : a)), { patch, plate, around } = best, bad = poor(best);
+  if (bad) return bad;
   // The room tells how the light changed. The plate has to have changed with it, or this is not the plate in the empty pictures.
   const room = gains(f, best.r, around), own = gains(f, best.r, plate), light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
   const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3) };
@@ -184,6 +188,11 @@ export function combine(results) {
   return results.every((r) => r.verdict === first) ? results[0] : { verdict: 'unknown', why: 'pictures disagree with each other' };
 }
 
+// The bed can come to rest further away than one cut of the picture covers. Each such place has its own cut and its own empty pictures:
+// "plate" is the first, then "plate-2" and so on. The bed stands at the one that fits best.
+export const cameraOf = (view) => view.split('-')[0];
+const atPlace = (results) => { const near = results.filter((r) => !r.away); return near.length ? near.reduce((a, b) => ((b.patch ?? 1) < (a.patch ?? 1) ? b : a)) : results[0]; };
+
 // Raised when the proof asks for more than it did, so an older proof no longer counts.
 const PROOF = 2;
 
@@ -191,7 +200,7 @@ export class PlateCheck {
   constructor(cfg, { grab } = {}) {
     this.cfg = cfg;
     this.dir = join(cfg.stateDir, 'vision');
-    this.grab = grab || ((name, box) => (name === 'printer' ? printerFrame(cfg.printer).then((jpg) => decode(jpg, { box })) : decode(cfg.camera.url, { box })));
+    this.grab = grab || ((name, box) => (cameraOf(name) === 'printer' ? printerFrame(cfg.printer).then((jpg) => decode(jpg, { box })) : decode(cfg.camera.url, { box })));
     // A damaged file counts as not set up, which keeps live printing off.
     this.setup = readJson(join(this.dir, 'setup.json'), { views: {}, proven: false }, () => {});
   }
@@ -214,17 +223,31 @@ export class PlateCheck {
     this.setup.proven = false; this.save();
   }
 
+  places(camera) { return Object.keys(this.setup.views).filter((v) => cameraOf(v) === camera); }
+  get cameras() { return [...new Set(Object.keys(this.setup.views).map(cameraOf))]; }
+
+  // Where new empty pictures belong, from the plate's corners in the whole picture: a known place with room around them, or a new one.
+  placeFor(camera, corners) {
+    const places = this.places(camera);
+    if (!corners) return { view: camera, box: this.setup.views[camera]?.box };
+    for (const view of places) {
+      try { const at = frameFor(corners, this.setup.views[view].box); if (at.plate.flat().every((v) => v >= 0.1 && v <= 0.9)) return { view, ...at }; } catch { /* outside this one */ }
+    }
+    return { view: places.length ? `${camera}-${places.length + 1}` : camera, ...frameFor(corners) };
+  }
+
   judge(viewName, img, lastPrint) {
     const v = this.setup.views[viewName];
     if (!v?.refs.length) throw new Error(`no empty-plate pictures for the ${viewName} camera yet; run "plate reference" first`);
     return judge(img, v, v.refs.map((r) => this.image(r)), lastPrint);
   }
 
-  // Proof on labelled pictures that were not used as references. One wrong "clear" fails it.
+  // Proof on labelled pictures that were not used as references. One wrong "clear" fails it. A camera with several places needs its picture
+  // cut for each of them (imgs); img alone means the first place.
   prove(samples) {
-    const report = samples.map((s) => ({ name: s.name, view: s.view, label: s.label, ...this.judge(s.view, s.img) }));
+    const report = samples.map((s) => ({ name: s.name, view: s.view, label: s.label, ...atPlace(Object.entries(s.imgs || { [s.view]: s.img }).map(([v, img]) => this.judge(v, img))) }));
     const problems = [];
-    for (const view of Object.keys(this.setup.views)) {
+    for (const view of this.cameras) {
       const mine = report.filter((r) => r.view === view), clear = mine.filter((r) => r.label === 'clear'), full = mine.filter((r) => r.label === 'occupied'), missing = mine.filter((r) => r.label === 'missing');
       if (clear.length < 5 || full.length < 10) problems.push(`${view}: needs at least 5 clear and 10 not-clear pictures`);
       if (missing.length < 3) problems.push(`${view}: needs at least 3 pictures with no plate on the bed`);
@@ -242,12 +265,14 @@ export class PlateCheck {
     if (!this.setup.views.plate) return { verdict: 'unknown', why: 'plate check is not set up' };
     const verdicts = [];
     let offline = null;
-    for (const view of Object.keys(this.setup.views)) {
-      const lp = `${view}-last-print.rgb`, last = useLastPrint && existsSync(join(this.dir, lp)) ? this.image(lp) : null, seen = [];
+    for (const view of this.cameras) {
+      const seen = [], places = this.places(view).map((v) => { const lp = `${v}-last-print.rgb`; return [v, useLastPrint && existsSync(join(this.dir, lp)) ? this.image(lp) : null]; });
       try {
         for (let i = 0; i < this.cfg.camera.samples; i++) {
           if (i) await new Promise((r) => setTimeout(r, this.cfg.camera.gapMs));
-          seen.push({ view, ...this.judge(view, await this.grab(view, this.setup.views[view].box), last) });
+          const at = [];
+          for (const [v, last] of places) at.push(this.judge(v, await this.grab(v, this.setup.views[v].box), last));
+          seen.push({ view, ...atPlace(at) });
         }
       } catch (e) { offline = { view, verdict: 'unknown', why: e.message }; continue; }
       verdicts.push(combine(seen));

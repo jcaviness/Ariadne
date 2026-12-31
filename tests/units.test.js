@@ -49,11 +49,12 @@ test('zip files round-trip and a cut file is refused', () => {
   assert.throws(() => readZip(z.subarray(0, z.length - 30)));
 });
 
-const head = '; printer_model = Bambu Lab A1 mini\n; nozzle_diameter = 0.4\n; filament_type = PLA\n; model printing time: 9m; total estimated time: 1h 5m 0s\n; total layer number: 40\nM104 S220\nM140 S60\nG1 X10 E1\n';
+const head = '; printer_model = Bambu Lab A1 mini\n; nozzle_diameter = 0.4\n; filament_type = PLA\n; model printing time: 9m; total estimated time: 1h 5m 0s\n; total layer number: 40\n;===== machine: A1 mini =====\nM104 S220\nM140 S60\nG1 X10 E1\n';
 const sliced = (t) => inspectSliced(writeZip([['Metadata/plate_1.gcode', t]]), { filament: 'PLA', nozzle: 0.4 });
 test('sliced files are checked', () => {
   const good = sliced(head); assert.deepEqual([good.ok, good.minutes, good.layers], [true, 65, 40]);
-  for (const [a, b, re] of [['A1 mini', 'P1S', /not the A1 mini/], ['= 0.4', '= 0.6', /nozzle size/], ['= PLA', '= ABS', /job needs PLA/], ['S220', 'S350', /nozzle temp/], ['S60', 'S110', /bed temp/], ['G1 X10 E1', '', /prints nothing/]]) assert.match(sliced(head.replace(a, b)).errors.join(), re);
+  for (const [a, b, re] of [['A1 mini', 'P1S', /not the A1 mini/], [';===== machine: A1 mini', ';', /own steps/], ['G1 X10 E1', 'G1 X10 E1\nG1 X65 Y245 F12000', /moves Y outside/], ['= 0.4', '= 0.6', /nozzle size/], ['= PLA', '= ABS', /job needs PLA/], ['S220', 'S350', /nozzle temp/], ['S60', 'S110', /bed temp/], ['G1 X10 E1', '', /prints nothing/]]) assert.match(sliced(head.replace(a, b)).errors.join(), re);
+  assert.equal(sliced(head + 'G91\nG1 Y-20\nG90\nG1 Z-1.01\nG1 X-13.5 Y180 Z180 ; Y999\n').ok, true);
   assert.equal(inspectSliced(Buffer.from('G28\n'), { filament: 'PLA', nozzle: 0.4 }).ok, false);
 });
 
@@ -67,18 +68,26 @@ test('swap files that heat, home, extrude or leave the printer are refused', () 
   assert.equal(checkSwapGcode('; nothing\n').ok, false);
 });
 
+const END = 'M140 S0\n{if (max_layer_z + 100.0) < 180}\n    G1 Z{max_layer_z + 100.0} F600\n    G1 Z{max_layer_z +98.0}\n{else}\n    G1 Z180 F600\n    G1 Z180\n{endif}\nM400 P100\nG1 X-13 Y180 F3600\nM400 S1\nM18 X Y Z\n';
 export function fakeProfiles() {
   const d = tmp();
-  for (const [k, n, x] of [['machine', 'Bambu Lab A1 mini 0.4 nozzle', { printer_model: 'Bambu Lab A1 mini' }], ['process', '0.20mm Standard @BBL A1M', {}], ['filament', 'Bambu PLA Basic @BBL A1M', { filament_type: ['PLA'] }], ['filament', 'Generic PETG @BBL A1M', { filament_type: ['PETG'] }]]) {
+  for (const [k, n, x] of [['machine', 'Bambu Lab A1 mini 0.4 nozzle', { printer_model: 'Bambu Lab A1 mini', include: ['A1 mini end'] }], ['process', '0.20mm Standard @BBL A1M', {}], ['filament', 'Bambu PLA Basic @BBL A1M', { filament_type: ['PLA'] }], ['filament', 'Generic PETG @BBL A1M', { filament_type: ['PETG'] }]]) {
     mkdirSync(join(d, k), { recursive: true });
     writeFileSync(join(d, k, 'base.json'), JSON.stringify({ name: `${k}_base`, a: '1', b: '1' }));
     writeFileSync(join(d, k, `${n.replace(/\W/g, '_')}.json`), JSON.stringify({ name: n, inherits: `${k}_base`, b: '2', ...x }));
   }
+  writeFileSync(join(d, 'machine', 'end.json'), JSON.stringify({ name: 'A1 mini end', instantiation: 'false', a: '3', b: '3', machine_end_gcode: END }));
   return d;
 }
+test('a print always ends in one place with the motors on', () => {
+  const end = buildSettings(fakeProfiles(), JOB).machine.machine_end_gcode;
+  assert.match(end, /G1 Z180 F600\n *G1 Z180\nM400 P100\nG1 X-13 Y180 F3600/);
+  assert.doesNotMatch(end, /^\s*M(18|84)\b|max_layer_z \+ 100|\{if|\{endif/m);
+  assert.match(end, /M140 S0/);
+});
 test('slicer settings are flattened and follow the job', () => {
   const d = fakeProfiles(), s = buildSettings(d, { ...JOB, infill_pct: 15, layer_height_mm: 0.16, supports: 'none' });
-  assert.deepEqual([s.machine.a, s.machine.b, s.machine.inherits], ['1', '2', undefined]);
+  assert.deepEqual([s.machine.a, s.machine.b, s.machine.inherits, s.machine.include, s.machine.name], ['3', '2', undefined, undefined, 'Bambu Lab A1 mini 0.4 nozzle']);
   assert.match(s.machine.before_layer_change_gcode, /G92 E0/);
   assert.deepEqual([s.process.sparse_infill_density, s.process.layer_height, s.process.enable_support], ['15%', '0.16', '0']);
   assert.throws(() => buildSettings(d, { ...JOB, filament: { type: 'ABS' } }), /no print settings/);
