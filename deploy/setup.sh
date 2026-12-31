@@ -125,6 +125,11 @@ lib_packages() { # names the packages that hold what the slicer is missing
       libgtk-3.so*|libgdk-3.so*) p=libgtk-3-0t64 ;; libsoup-3.0.so*) p=libsoup-3.0-0 ;; libsecret-1.so*) p=libsecret-1-0 ;;
       libgstreamer-1.0.so*|libgstbase-1.0.so*) p=libgstreamer1.0-0 ;; libgst*) p=libgstreamer-plugins-base1.0-0 ;;
       libwayland-server.so*) p=libwayland-server0 ;; libmspack.so*) p=libmspack0t64 ;; libSM.so*) p=libsm6 ;; libICE.so*) p=libice6 ;;
+      libGLX.so*) p=libglx0 ;; libatk-1.0.so*) p=libatk1.0-0t64 ;; libcairo.so*) p=libcairo2 ;; libcairo-gobject.so*) p=libcairo-gobject2 ;;
+      libdbus-1.so*) p=libdbus-1-3 ;; libdrm.so*) p=libdrm2 ;; libfontconfig.so*) p=libfontconfig1 ;; libgdk_pixbuf-2.0.so*) p=libgdk-pixbuf-2.0-0 ;;
+      libglib-2.0.so*|libgio-2.0.so*|libgobject-2.0.so*|libgmodule-2.0.so*) p=libglib2.0-0t64 ;; libharfbuzz.so*) p=libharfbuzz0b ;;
+      libpango-1.0.so*) p=libpango-1.0-0 ;; libpangocairo-1.0.so*) p=libpangocairo-1.0-0 ;; libpangoft2-1.0.so*) p=libpangoft2-1.0-0 ;;
+      libwayland-client.so*) p=libwayland-client0 ;; libwayland-egl.so*) p=libwayland-egl1 ;; libxkbcommon.so*) p=libxkbcommon0 ;;
       *) die "OrcaSlicer needs $l and this script does not know which package has it" ;;
     esac
     apt-cache show "$p" >/dev/null 2>&1 || p=${p%t64}
