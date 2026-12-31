@@ -41,7 +41,8 @@ export function inspectSliced(buf, { filament, nozzle }) {
   if (far) errors.push(`sliced file moves ${far} outside the printer`);
   return {
     ok: !errors.length, errors, minutes: duration(text), layers: num(/total layer number:\s*(\d+)/i, text),
-    grams: num(/total filament (?:used|weight)[^=:]*\[g\]\s*[:=]\s*([\d.]+)/i, text),
+    // OrcaSlicer writes "filament used [g]", BambuStudio "total filament weight [g]".
+    grams: num(/^;\s*(?:total )?filament (?:used|weight)[^=:\n]*\[g\]\s*[:=]\s*([\d.]+)/im, text),
   };
 }
 

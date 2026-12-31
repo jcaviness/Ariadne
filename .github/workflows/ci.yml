@@ -70,6 +70,8 @@ jobs:
           grep -q '^;=* machine: A1 mini' "$G.moves"
           # Up to Z180, then bed forward, and after that no move but the 1 mm down, and the motors stay on.
           awk '/^ *G1 Z180/{z=1} /^G1 X-13 Y180/{if(z)at=NR; bad=0; next} at&&/^ *(M18|M84|G[0-3] .*[XYZ])/&&!/^G1 Z-1 F600/{bad=1} END{exit !(at&&!bad)}' "$G.moves"
+          # The weight has to be read from it, or every job without a color would take slot 1.
+          node -e 'const r = JSON.parse(fs.readFileSync(process.argv[1])); console.log(r.sliced); process.exit(r.sliced.grams > 0 ? 0 : 1)' "$(ls /tmp/tmp.*/jobs/Sliced/ZZ-TEST-TOP.slice_report.json | head -1)"
       - name: The timer runs in test mode, settings are private, a second install keeps them
         run: |
           F=~/.config/ariadne/ariadne.env

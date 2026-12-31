@@ -73,6 +73,7 @@ Look at `STATUS.txt` once, about five minutes later. Do not keep checking after 
 | waiting for the other plates of its set | Send the missing ones. A refused one is replaced under a new `job_id` with the same `set`. |
 | REFUSED | Fix the reason and send a new job that replaces this one. For `would come loose`, change the design, not the job file. |
 | printing, printed | Tell the owner in a line. |
+| ended, but the camera could not look | Ask the owner to look at the part in the basket. Everything waits until they press Resume. If the part is bad, send a new job for it. |
 | FAILED, will be printed again | Nothing. It is a plate of a set, and Ariadne does it. |
 | FAILED | Its plate is already in the basket. Change what caused it (a wider base, a brim, another filament) and send it once more under a new number. Failed twice: tell the owner. |
 | ended, but the camera could not look | Ask the owner to look in the basket. Do not send it again before that. |

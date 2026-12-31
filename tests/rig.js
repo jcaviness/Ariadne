@@ -37,10 +37,10 @@ export function rig({ verdicts = ['clear'], status = {}, live = true, cycler = t
   };
   r.plate = { ready: proven, corner: true, front: true, lookAt: async (spot) => { if (spot === 'front') return { verdict: r.fronts.shift() || 'clear', why: 'test' }; r.corners++; return { verdict: r.cornerSeen || 'clear', why: 'test' }; }, forgets: 0, remembered: 0, forgetLastPrint() { this.forgets++; }, rememberLastPrint: async () => { if (r.noPicture) return false; r.plate.remembered++; return true; }, check: async ({ useLastPrint } = {}) => {
     // The look at a finished print, which has its part on the plate unless r.end says otherwise.
-    if (useLastPrint === false && r.make().state.active?.type === 'print') { r.ends++; return { verdict: r.end || 'occupied', why: 'test' }; }
+    if (useLastPrint === false && r.make().state.active?.type === 'print') { r.ends++; r.onEnd?.(); return { verdict: r.end || 'occupied', why: 'test' }; }
     return { verdict: r.verdicts[Math.min(r.checks++, r.verdicts.length - 1)], why: 'test' };
   } };
-  r.make = () => new Pipeline(cfg, { store: r.store, printer: r.printer, plate: r.plate, detector: r.detector, watchReady: () => seen, frame: async () => Buffer.alloc(3), now: () => r.clock, prepareJob: async (j, _s, work) => { if (r.refuse?.(j)) return { ok: false, stage: 'mesh', errors: ['mesh is not watertight'] }; (r.sliced ||= []).push(j); const file = join(work, 'out.3mf'); writeFileSync(file, writeZip([['Metadata/plate_1.gcode', 'G1 X1 E1\n; EXECUTABLE_BLOCK_END\n']])); return { ok: true, errors: [], file, sliced: { minutes: 30, grams: 20 } }; } });
+  r.make = () => new Pipeline(cfg, { store: r.store, printer: r.printer, plate: r.plate, detector: r.detector, watchReady: () => seen, frame: async () => Buffer.alloc(3), now: () => r.clock, prepareJob: async (j, _s, work) => { if (r.refuse?.(j)) return { ok: false, stage: 'mesh', errors: ['mesh is not watertight'] }; (r.sliced ||= []).push(j); const file = join(work, 'out.3mf'); writeFileSync(file, writeZip([['Metadata/plate_1.gcode', 'G1 X1 E1\n; EXECUTABLE_BLOCK_END\n']])); return { ok: true, errors: [], file, sliced: { minutes: 30, grams: r.grams === undefined ? 20 : r.grams } }; } });
   r.make().setPlates(plates);
   r.tick = async (min = 2) => { r.clock += min * 60000; return r.make().tick(); };
   // The print is over and rests before the plate swap in its own file.

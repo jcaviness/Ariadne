@@ -59,6 +59,9 @@ const head = '; printer_model = Bambu Lab A1 mini\n; nozzle_diameter = 0.4\n; fi
 const sliced = (t) => inspectSliced(writeZip([['Metadata/plate_1.gcode', t]]), { filament: 'PLA', nozzle: 0.4 });
 test('sliced files are checked', () => {
   const good = sliced(head); assert.deepEqual([good.ok, good.minutes, good.layers], [true, 65, 40]);
+  // How each slicer writes the weight. The first is what the slicer on the home server writes, after the settings.
+  for (const line of ['; filament used [mm] = 4219.91\n; filament used [cm3] = 10.15\n; filament used [g] = 12.79', '; total filament used [g] = 12.79', '; total filament weight [g] : 12.79']) assert.equal(sliced(`; filament_density: 1.26\n${head}${line}\n`).grams, 12.79, line);
+  assert.equal(good.grams, null);
   for (const [a, b, re] of [['A1 mini', 'P1S', /not the A1 mini/], ['; EXECUTABLE_BLOCK_END', ';', /no known end/], [';===== machine: A1 mini', ';', /own steps/], ['G1 X10 E1', 'G1 X10 E1\nG1 X65 Y245 F12000', /moves Y outside/], ['= 0.4', '= 0.6', /nozzle size/], ['= PLA', '= ABS', /job needs PLA/], ['S220', 'S350', /nozzle temp/], ['S60', 'S110', /bed temp/], ['G1 X10 E1', '', /prints nothing/]]) assert.match(sliced(head.replace(a, b)).errors.join(), re);
   assert.equal(sliced(head + 'G91\nG1 Y-20\nG90\nG1 Z-1.01\nG1 X-13.5 Y180 Z180 ; Y999\n').ok, true);
   assert.equal(inspectSliced(Buffer.from('G28\n'), { filament: 'PLA', nozzle: 0.4 }).ok, false);

@@ -23,6 +23,8 @@ const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, fresh: false, fai
 const LOOKS = [60000, 10 * 60000];
 // Long enough for the moves of a swap that was sent by itself. The printer says nothing about them.
 const SWAP_MS = 4 * 60000;
+// What a print is taken to use when its file does not say, so that its slot still counts as used.
+const SOME_G = 10;
 // This many failed prints in a row point at the printer or the filament, not at the part.
 const FAILS = 2;
 // The printer waits this long for someone to put its filament right before the print moves to another slot.
@@ -34,6 +36,7 @@ const PAUSED = 'Ariadne paused this print because the camera sees what looks lik
 const NEVER = 'the printer took the print but was never seen running it. Switching the printer off and on has cleared this before';
 // A print's own plate swap takes about two minutes.
 const SWAP_LATE = 10 * 60000;
+const unseen = (a) => `the plate of ${a.jobId} was dumped before the camera could look at it. See in the basket how it came out`;
 const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
 
 export class Pipeline {
@@ -217,7 +220,7 @@ export class Pipeline {
       this.close(a, a.end || (a.stopping && { bad: a.stopping }));
       // The file ran to its last line, so a plate was used, whatever the camera says about the new one.
       this.state.plates = Math.max(0, this.state.plates - 1);
-      const swap = this.state.active = { type: 'cycle', jobId: a.jobId, at: this.now(), ran: true }; this.cleared(); this.save();
+      const swap = this.state.active = { type: 'cycle', jobId: a.jobId, at: this.now(), ran: true, unseen: this.state.jobs[a.jobId].phase === 'unseen' }; this.cleared(); this.save();
       await this.archive(a.jobId);
       await this.arrived(swap);
       return;
@@ -225,15 +228,16 @@ export class Pipeline {
     const end = await this.ended(a);
     // Neither printed nor failed until the camera has looked. Meanwhile no swap and no other job.
     if (end.wait) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait}. Nothing else starts until it can.`); return; }
-    this.close(a, end);
+    this.close(a, end.unsure ? null : end);
     Object.assign(this.state, { active: null, occupiedAt: null });
     this.save();
     await this.picture();
     await this.archive(a.jobId);
+    if (end.unsure) this.hold(`print ${a.jobId} has ended, but the camera cannot tell how it came out: ${end.unsure}`);
     if (end.bad) this.hold(`print ${a.jobId} failed, although the printer says it finished: ${end.bad}`);
   }
 
-  // How a print came out: { bad: why } failed, {} printed, nothing at all when its plate was dumped before the camera could look.
+  // How a print came out: { bad: why } failed, {} printed, nothing at all when the camera did not get to see it or could not tell.
   close(a, end) {
     const s = this.state, job = s.jobs[a.jobId], phase = !end ? 'unseen' : 'bad' in end ? 'failed' : 'done';
     Object.assign(job, { phase, why: end?.bad, finishedAt: new Date(this.now()).toISOString() }); s.needPicture = true;
@@ -243,7 +247,6 @@ export class Pipeline {
     job.tell = true; this.again(a, job, phase, end?.bad);
     s.failures = phase === 'done' ? 0 : phase === 'failed' ? (s.failures || 0) + 1 : s.failures;
     this.say({ done: 'print_done', failed: 'print_failed', unseen: 'print_not_seen' }[phase], { job: a.jobId, why: end?.bad });
-    if (phase === 'unseen') this.alert(`The plate of ${a.jobId} was dumped before the camera could look at it. See how it came out in the basket.`);
   }
 
   // Does this print get another try? From another slot when only the filament was in the way. A plate of a set gets one more after the
@@ -295,13 +298,21 @@ export class Pipeline {
   // The print is over and stands still for a moment before its own file swaps the plate. This is the last look at it.
   async rest(a, status) {
     if (a.end?.empty) { await this.stop(a, a.end.bad); return; } // the first stop did not take
-    if (a.end || status.remainingMin < 2) return; // looked already, or the plate is about to go
+    // "Minutes left" is 2 and then 1 during the rest. It is 0 before it, while the head still moves away, and 0 again during the swap.
+    if (a.end || !(status.remainingMin >= 1)) return;
     const end = await this.ended(a);
-    if (end.wait) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait}. Its plate is swapped in a moment either way.`); return; }
+    // A look that ran into the swap shows moving plates, so it counts only when the printer still rests afterwards.
+    if (!(await this.resting(a))) { this.say('look_too_late', { job: a.jobId }); return; }
+    // The next pass, seconds from now, looks again for as long as the rest lasts.
+    if (end.wait || end.unsure) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait || end.unsure}. Its plate is swapped in a moment either way.`); return; }
     a.end = end;
     if (!end.empty) { this.save(); return; }
     // The part may hang on the print head, so nothing may move. Stopping the file stops the swap in it.
     await this.stop(a, end.bad);
+  }
+
+  async resting(a) {
+    try { const now = await this.printer.status(); return now.job === a.title && now.state === 'RUNNING' && now.remainingMin >= 1; } catch { return false; }
   }
 
   async stop(a, why) {
@@ -331,7 +342,7 @@ export class Pipeline {
   // A swap should have put a new plate on the bed. Only the camera can tell.
   async arrived(a) {
     const s = this.state;
-    if (!(await this.light())) { this.alert('The plate was swapped, but the printer light could not be confirmed on, so the camera cannot check the new one.'); return; }
+    if (!(await this.light())) { this.alert('The plate was swapped, but the printer light could not be confirmed on, so the camera cannot check the new one.'); if (a.unseen) this.alert(unseen(a)); return; }
     const front = await this.gone(a);
     if (front) { this.hold(`${front}. Nothing else starts until it is gone`); return; }
     const plate = await this.plate.check({ useLastPrint: false });
@@ -340,6 +351,8 @@ export class Pipeline {
     this.moved(a);
     Object.assign(s, { active: null, fresh: true, occupiedAt: null }); this.cleared();
     this.say('plate_swapped', { plates: s.plates });
+    // Nobody saw how the last print came out, so it may have failed, and the next one could fail the same way.
+    if (a.unseen) { this.hold(unseen(a)); return; }
     if (s.failures >= FAILS) this.hold(`${s.failures} prints in a row failed, so it is probably the printer or the filament`);
   }
 
@@ -356,8 +369,9 @@ export class Pipeline {
       let why = swap.why;
       try { if (!why) why = (await this.printer.moves(pushSteps(swap.home), { guard: (now, step) => this.mayMove(now, step) })).refused; } catch (e) { why = e.message; }
       this.say('pushed', { why });
-      if (why) return `the old plate is stuck on the front of the printer, and it could not be pushed off: ${why}`;
+      // Some of the moves may have run, so look again either way.
       seen = await look();
+      if (why) return `the old plate was stuck on the front of the printer, and it could not be pushed off: ${why}. ${{ clear: 'The camera now sees the front empty', occupied: 'The plate is still there' }[seen.verdict] || 'The camera cannot tell whether it is still there'}`;
     }
     if (seen.verdict === 'clear') return null;
     return seen.verdict === 'occupied' ? `the old plate is stuck on the front of the printer${a.pushed ? ', also after the bed pushed it' : ''}` : `the camera cannot tell whether the old plate is off the printer (${seen.why})`;
@@ -391,6 +405,8 @@ export class Pipeline {
     if (w.title === a.title && w.last === 'pause' && !w.paused) return { bad: 'the camera saw loose strands while it printed' };
     const plate = await this.plate.check({ useLastPrint: false });
     this.say('end_check', { job: a.jobId, verdict: plate.verdict, why: plate.why });
+    // Not sure is not the same as printed.
+    if (plate.verdict !== 'clear' && plate.verdict !== 'occupied') return { unsure: plate.why };
     return plate.verdict === 'clear' ? { bad: 'the plate looks empty, so the part is not where it was printed', empty: true } : {};
   }
 
@@ -535,21 +551,24 @@ export class Pipeline {
   title(id) { return `ariadne-${id}-${this.now().toString(36)}`; }
 
   // Asked once more right before the start command: slicing and sending the file can take minutes.
-  notReady(status, job) {
-    const r = printerReady(status, job, this.cfg.limits);
-    return r.block[0] || r.wait[0] || null;
+  // chosen: the spool the slot was picked for. When it was changed meanwhile, the next pass picks again.
+  notReady(status, job, chosen) {
+    const r = printerReady(status, job, this.cfg.limits), slot = job?.ams_lite.target_slot;
+    const other = slot && chosen !== undefined && spool(status.trays.find((t) => t.slot === slot)) !== chosen;
+    return r.block[0] || r.wait[0] || (other ? `the filament in slot ${slot} was changed` : null);
   }
 
   async send(active, name, data, extra) {
     const s = this.state, job = s.jobs[active.jobId];
+    const tray = s.trays?.find((t) => t.slot === active.slot) || {};
     let sent = false;
     try {
-      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, guard: (now) => this.notReady(now, this.withSlot(job)), onSent: () => {
+      const r = await this.printer.startJob({ name, data, title: active.title, ...extra, guard: (now) => this.notReady(now, this.withSlot(job), spool(tray)), onSent: () => {
         sent = true; Object.assign(s, { active, tries: 0, fresh: false, needPicture: true });
-        const tray = s.trays?.find((t) => t.slot === active.slot) || {}, at = new Date(active.at).toISOString();
+        const at = new Date(active.at).toISOString();
         Object.assign(job, { phase: 'printing', startedAt: active.at, why: undefined, tray: { slot: active.slot, type: tray.type, color: tray.color, why: job.pick.why } });
         (job.runs ||= []).push({ slot: active.slot, filament: tray.type, color: colorName(tray.color), slot_why: job.pick.why, started: at });
-        s.used[active.slot] = { spool: spool(tray), g: (s.used[active.slot]?.g || 0) + (job.grams || 0) };
+        s.used[active.slot] = { spool: spool(tray), g: (s.used[active.slot]?.g || 0) + (job.grams || SOME_G) };
         this.save();
       } });
       if (r.refused) { this.alert(`Job ${active.jobId} is waiting: ${r.refused}.`); return false; }

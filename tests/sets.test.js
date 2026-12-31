@@ -65,6 +65,18 @@ test('two single jobs do not both take slot 1', async () => {
   const r = rig({ status: { trays: SLOTS }, job: { ...open, filament: { type: 'PLA', color: 'blue' } } }); await r.tick(); r.send('ZZ-2', { ...open, filament: { type: 'PLA', color: 'blue' } }); await end(r);
   assert.deepEqual(r.starts.map((s) => s.slot), [1, 3]);
 });
+test('jobs that name no color move from slot to slot, also when a file does not say how much it uses', async () => {
+  for (const grams of [12.79, null]) {
+    const r = rig({ status: { trays: SLOTS.map((t) => ({ ...t, type: 'PLA' })) }, job: { ...open, filament: { type: 'PLA' } }, plates: 5 }); r.grams = grams; await r.tick();
+    r.send('ZZ-2', { ...open, filament: { type: 'PLA' } }); await end(r); r.send('ZZ-3', { ...open, filament: { type: 'PLA' } }); await end(r);
+    assert.equal(new Set(r.starts.map((s) => s.slot)).size, 3, String(grams));
+  }
+});
+test('a plate of a set that the camera missed stops the set until someone has looked', async () => {
+  const r = set({ plates: 5 }); await r.tick(); r.rest(0); await r.tick(); r.finish(); let t = await r.tick();
+  assert.equal(phase(t, 'P-1'), 'unseen'); assert.match(t.state.alert, /P-1 was dumped before/); await r.tick(); assert.deepEqual(order(r), ['P-1']);
+  r.make().resume(); await r.tick(); await end(r); t = await end(r); assert.deepEqual(order(r), ['P-1', 'P-2', 'P-3']); assert.match(r.page(), /box: 2 of 3 printed/);
+});
 test('a set waits until every plate is there, then prints in order from one slot', async () => {
   const r = rig({ status: { trays: SLOTS }, job: { job_id: 'P-1', ...plate(1) } }); r.send('P-3', plate(3)); let t = await r.tick(); t = await r.tick(11);
   assert.deepEqual(r.starts, []); assert.match(r.line('P-1'), /still needs plate 2/); assert.match(r.page(), /box: 0 of 3 printed\..*plate 2 NOT SENT YET/); assert.equal(t.state.alert, '');
