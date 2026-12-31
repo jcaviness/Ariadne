@@ -7,6 +7,7 @@ export function printerReady(status, job, limits) {
   if (!status.idle) wait.push(`printer is ${String(status.state).toLowerCase()}`);
   if (status.error) block.push('printer shows an error');
   if (status.seriousHms) block.push('printer shows a serious warning');
+  if (status.leftover) block.push('a piece of filament is left in the print head although no slot is loaded, and a new print would jam on it. Someone has to clear it by hand');
   if (!status.sdcard) block.push('printer has no memory card');
   if (!(Math.abs(status.nozzleMm - limits.nozzle) < 0.01)) block.push(`printer reports nozzle ${Number.isFinite(status.nozzleMm) ? status.nozzleMm : 'unknown'}, job needs ${limits.nozzle}`);
   if (job) {

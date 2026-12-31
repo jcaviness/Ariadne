@@ -44,6 +44,8 @@ test('what the printer says about a slot is no fault of the printer itself', () 
   s = n({ hms: [{ attr: 0x12002200, code: 0x00030001 }, { attr: 0x05000100, code: 0x00020001 }, { attr: 0x12008000, code: 0x00020001 }] }); assert.deepEqual(s.badSlots, []); assert.equal(s.seriousHms, 2);
   assert.equal(n({ print_error: 0x12008011 }).feed, 'ran out'); assert.equal(n({ print_error: 0x12008011 }).error, 0x12008011);
   assert.equal(n({ print_error: 0x12008015 }).feed, '', 'stuck in the print head: another slot cannot help'); assert.equal(n({ print_error: 0x03008011 }).feed, '');
+  const head = (sensor, tray) => n({ hw_switch_state: sensor, ams: { tray_now: tray } }).leftover;
+  assert.equal(head(1, '255'), true, 'filament in the head and no slot loaded: a broken piece'); assert.equal(head(1, '2'), false); assert.equal(head(0, '255'), false); assert.equal(n({}).leftover, false);
 });
 
 const phase = (t, id) => t.state.jobs[id].phase, SLOTS = [T(1, 'PLA', BLUE), T(2, 'PLA', RED), T(3, 'PLA', BLUE), T(4, 'PETG', BLACK)];

@@ -2,6 +2,14 @@
 
 Printed parts that help Ariadne. `deploy/setup.sh trial parts/<folder>` slices a set and sends nothing. To print one, copy the designs and then the job files into `Inbox`. None of them has been printed yet.
 
+## toy-boat-whale: the next test, two plates
+
+A small harbor boat and a round whale, one to a plate, for the first real run of a set from start to end. Original designs, each in one piece with a wide flat foot, no supports and nothing small that could break off.
+
+- Size: boat 72 x 34 x 34 mm, whale 78 x 49 x 24 mm, PLA.
+- Both ask for yellow, so both print from one slot and no color changes between the plates. A change of color is one more load and unload in the print head, which is where the last tries jammed.
+- Needs the plate on the bed and two spares: one for the second toy, one in case a plate fails.
+
 ## plate-rack: ready to print, two plates
 
 Two equal rails that hold up to five build plates on edge. They keep the used and spare plates in one place and unbent, so that reloading is one trip. Bent plates are a reason other owners of plate changers give for plates that get stuck on their way out.
@@ -9,7 +17,6 @@ Two equal rails that hold up to five build plates on edge. They keep the used an
 - Place: a shelf or table away from the printer, with the rails 10 to 14 cm apart. Plates stand in the slots across both rails. The holes take two screws each if it goes on a shelf.
 - Size: 170 x 30 x 23 mm each, flat foot, no supports, PLA.
 - Nothing had to be measured. The slots are 4 mm at the bottom and 11 mm at the top, much wider than a plate.
-- It is also the first real set of two plates (`"set"` in the job files), so it tests that on the printer.
 
 ## drop-rails: measure first
 

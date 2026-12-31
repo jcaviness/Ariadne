@@ -149,6 +149,8 @@ export function normalize(r) {
     bedC: Number(r.bed_temper ?? NaN), nozzleC: Number(r.nozzle_temper ?? NaN),
     nozzleMm: Number(r.nozzle_diameter ?? NaN), error: err === STOPPED ? 0 : err,
     layer: Number(r.layer_num ?? 0),
+    // The print head feels filament, yet no slot is loaded (255): a broken piece was left behind, and the next load would jam on it.
+    leftover: Number(r.hw_switch_state) === 1 && Number(r.ams?.tray_now) === 255,
     // Trouble with the slot in use, and the slots the printer warns about. Neither is a fault of the printer itself.
     feed: (feeder(err) && FEED[err & 0xffff]) || '', badSlots: [...new Set(serious.map(slotOf).filter(Boolean))],
     // Severity 1 and 2 (fatal, serious) sit in the top half of the code.

@@ -50,8 +50,9 @@ jobs:
           test -z "$(comm -23 "$RUNNER_TEMP/before" "$RUNNER_TEMP/after")"
           while read -r u pid; do test "$(systemctl show -p MainPID --value "$u")" = "$pid" || { echo "$u restarted"; exit 1; }; done < "$RUNNER_TEMP/units"
       - run: deploy/setup.sh trial
-      - name: The printed helpers slice as they are, and the drop rails only once they are measured
+      - name: The toys and printed helpers slice as they are, and the drop rails only once they are measured
         run: |
+          deploy/setup.sh trial parts/toy-boat-whale
           deploy/setup.sh trial parts/plate-rack
           ! deploy/setup.sh trial parts/drop-rails
           M="$RUNNER_TEMP/rails"; cp -r parts/drop-rails "$M"

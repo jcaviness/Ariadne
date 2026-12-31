@@ -158,7 +158,7 @@ test('no swap with a file that was changed', async () => {
   const r = rig({ verdicts: ['occupied'] }); writeFileSync(r.swap, SWAP + 'G28\n'); await r.tick(); await r.tick(); const t = await r.tick();
   assert.deepEqual(r.starts, []); assert.match(t.state.alert, /not the approved one/);
 });
-const notReady = { running: { state: 'RUNNING', idle: false }, paused: { state: 'PAUSE', idle: false }, 'wrong nozzle': { nozzleMm: 0.6 }, 'wrong filament': { trays: [{ slot: 1, type: 'PETG' }] }, 'empty slot': { trays: [] }, error: { error: 5 }, warning: { seriousHms: 1 }, 'no card': { sdcard: false } };
+const notReady = { running: { state: 'RUNNING', idle: false }, paused: { state: 'PAUSE', idle: false }, 'wrong nozzle': { nozzleMm: 0.6 }, 'wrong filament': { trays: [{ slot: 1, type: 'PETG' }] }, 'empty slot': { trays: [] }, error: { error: 5 }, 'filament left in the head': { leftover: true }, warning: { seriousHms: 1 }, 'no card': { sdcard: false } };
 for (const [name, status] of Object.entries(notReady)) test(`printer not ready (${name}): nothing is sent, not even a swap`, async () => {
   const r = rig({ status, verdicts: ['occupied'] }); await r.tick(); await r.tick(); await r.tick();
   assert.deepEqual(r.starts, []);

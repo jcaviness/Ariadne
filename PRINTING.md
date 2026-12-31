@@ -62,7 +62,7 @@ Send one design and one job per plate, each with its own `job_id`, and tie them 
 - `id` is the same in every job of the set and new for each set. `of` is the number of plates, 2 to 20. Give each plate its own number.
 - Put as much on each plate as fits well, with small parts apart from tall ones.
 - Send all of them at once. Nothing prints until every plate has been accepted; then they print one after the other in one color. Each needs a spare plate, and one more in case a plate fails. With fewer loaded, Ariadne prints what it can and says that it waits for plates.
-- `parts/plate-rack` in the code is a set of two that you can copy.
+- `parts/toy-boat-whale` in the code is a set of two that you can copy.
 
 When a plate fails, it goes into the basket like any other, the other plates go on, and Ariadne prints the failed one once more at the end with a rim around its foot. Do not send it again yourself while its line says that. Two failed plates in a row stop everything, because then it is the printer or the filament.
 

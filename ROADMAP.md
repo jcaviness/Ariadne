@@ -14,7 +14,7 @@ Each line has an issue with what is known, what is left and when it is done. Tak
 
 Live printing stays off until 1 to 3 are done.
 
-Then a real set of two plates from start to end, `parts/plate-rack`: #25
+Then a real set of two plates from start to end, `parts/toy-boat-whale`: #25
 
 ## Next: the owner out of the loop
 
