@@ -14,11 +14,12 @@ function rig({ verdicts = ['clear'], status = {}, live = true, cycler = true, pr
   const dir = tmp(), swap = join(dir, 'swap.gcode');
   writeFileSync(swap, SWAP);
   const cfg = config({ ARIADNE_MODE: live ? 'live' : 'dry_run', ARIADNE_PRINTER_HOST: 'p', ARIADNE_PRINTER_SERIAL: 's', ARIADNE_PRINTER_ACCESS_CODE: 'x', ARIADNE_CAMERA_URL: 'rtsp://c', ARIADNE_WATCH_DIR: watched ? 'w' : '', ARIADNE_WATCH_GAP_MS: '0', ARIADNE_CYCLER_ENABLED: String(cycler), ARIADNE_CYCLER_GCODE: swap, ARIADNE_CYCLER_GCODE_SHA256: sha256(SWAP) });
-  const r = { cfg, dir, clock: 1e12, now: { ...IDLE, ...status }, starts: [], checks: 0, verdicts, startError: null, swap, loose: 0, pauses: 0, looks: 0 };
+  const r = { cfg, dir, clock: 1e12, now: { ...IDLE, ...status }, starts: [], checks: 0, verdicts, startError: null, swap, lights: 0, loose: 0, pauses: 0, looks: 0 };
   r.store = new LocalStore(dir);
   writeFileSync(join(dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, ...job })); writeFileSync(join(dir, 'Inbox', 'part.stl'), 'x');
   r.detector = { open: async () => { if (r.noDetector) throw new Error('the detector is broken'); }, score: async () => { if (r.noDetector) throw new Error('the detector is broken'); r.looks++; return r.loose; } };
   r.printer = {
+    light: async () => { r.lights++; if (r.dark) throw new Error('no light'); return true; },
     pause: async (title) => { if (r.now.job !== title) return false; r.pauses++; if (r.pauseFails) return false; r.now = { ...r.now, state: 'PAUSE' }; return true; },
     status: async () => { if (!r.now) throw new Error('offline'); return r.now; },
     startJob: async (o) => { if (r.startError === 'before') throw new Error('no'); const why = o.guard(r.later || r.now); if (why) return { refused: why }; o.onSent(); if (r.startError === 'after') throw new Error('lost'); r.starts.push(o); r.now = { ...r.now, state: 'RUNNING', idle: false, job: o.title }; return { confirmed: true }; },
@@ -62,6 +63,15 @@ test('camera unsure: no print, no swap, alert', async () => {
   const r = rig({ verdicts: ['unknown'] }); let t;
   for (let i = 0; i < 4; i++) t = await r.tick();
   assert.deepEqual(r.starts, []); assert.ok(t.state.alert);
+});
+test('the printer light comes on before the plate is looked at; without it nothing prints, swaps or is remembered', async () => {
+  const r = rig({ verdicts: ['occupied'] }), order = [], { light } = r.printer, { check } = r.plate;
+  r.printer.light = async () => { order.push('light'); return light(); }; r.plate.check = async () => { order.push('look'); return check(); };
+  await r.tick(); assert.deepEqual(order, ['light', 'look']);
+  r.dark = true; let t; for (let i = 0; i < 4; i++) t = await r.tick();
+  assert.deepEqual(r.starts, []); assert.equal(r.checks, 1); assert.match(t.state.alert, /light could not be confirmed on/); assert.match(r.line(JOB.job_id), /light could not be confirmed on/);
+  const p = rig(); await p.tick(); p.send('ZZ-2'); await p.tick(); p.dark = true; p.finish(); await p.tick(); await p.tick(); assert.equal(p.plate.remembered, 0); assert.deepEqual(p.kinds(), ['print']);
+  p.dark = false; await p.tick(); assert.equal(p.plate.remembered, 1); assert.deepEqual(p.kinds(), ['print', 'print']);
 });
 test('one glimpse of something is not enough to dump a plate', async () => {
   const r = rig({ verdicts: ['occupied', 'clear'] }); await r.tick(); await r.tick();

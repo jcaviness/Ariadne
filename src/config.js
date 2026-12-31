@@ -32,7 +32,7 @@ export function loadConfig(env = process.env) {
       certSha256: (env.ARIADNE_PRINTER_CERT_SHA256 || '').replace(/:/g, '').toLowerCase(),
       urlPrefix: env.ARIADNE_PRINTER_URL_PREFIX || 'file:///sdcard/',
     },
-    camera: { url: env.ARIADNE_CAMERA_URL || '', samples: num(env.ARIADNE_CAMERA_SAMPLES, 3), gapMs: num(env.ARIADNE_CAMERA_GAP_MS, 1500) },
+    camera: { url: env.ARIADNE_CAMERA_URL || '', samples: num(env.ARIADNE_CAMERA_SAMPLES, 3), gapMs: num(env.ARIADNE_CAMERA_GAP_MS, 1500), lightMs: num(env.ARIADNE_CAMERA_LIGHT_MS, 5000) },
     // Empty: prints are not watched. Set by deploy/setup.sh watch.
     watch: { dir: env.ARIADNE_WATCH_DIR || '', looks: num(env.ARIADNE_WATCH_LOOKS, 10), gapMs: num(env.ARIADNE_WATCH_GAP_MS, 8000) },
     cycler: {

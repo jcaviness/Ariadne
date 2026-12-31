@@ -35,6 +35,7 @@ let plate; // read after the lock is held, so it is never out of date
 const pipeline = () => new Pipeline(cfg, { store: openStore(cfg), printer: new Printer(cfg.printer), plate, ha: (memory) => openHa(cfg, memory) });
 const PIC = /\.(jpe?g|png|bmp)$/i;
 
+const lightOn = async () => { if (await new Printer(cfg.printer).light()) await new Promise((r) => setTimeout(r, cfg.camera.lightMs)); };
 const loose = async (detector, from) => detector.score(await decode(from, { box: watchBox(plate.setup.views.plate?.box), size: [SIZE, SIZE] }));
 
 async function doctor() {
@@ -49,7 +50,7 @@ async function doctor() {
   await step('slicer profiles', async () => { for (const type of ['PLA', 'PETG']) buildSettings(cfg.slicer.profilesDir, { filament: { type } }); });
   await step('printer', async () => { must(cfg.printer.host && cfg.printer.serial && cfg.printer.accessCode, 'address, serial or access code not set'); const s = await new Printer(cfg.printer).status(); return `${s.state}, nozzle ${s.nozzleMm}, slots ${s.trays.map((t) => t.type || 'empty').join('/')}, position ${s.homed ? 'known' : 'not known'}`; });
   await step('plate camera', async () => { must(cfg.camera.url, 'address not set'); await decode(cfg.camera.url); });
-  await step('plate check', async () => { must(plate.ready, 'not proven on real pictures yet'); const r = await plate.check(); return `${r.verdict} (${r.why})`; });
+  await step('plate check', async () => { must(plate.ready, 'not proven on real pictures yet'); await lightOn(); const r = await plate.check(); return `${r.verdict} (${r.why})`; });
   await step('spaghetti check', async () => { must(cfg.watch.dir, 'switched off'); must(cfg.camera.url, 'no camera'); return `sees ${(await loose(new Detector(cfg.watch.dir), cfg.camera.url)).toFixed(2)} right now, 0 is nothing loose`; });
   await step('plate changer', async () => {
     must(cfg.cycler.enabled, 'switched off'); must(existsSync(cfg.cycler.gcodeFile), 'swap file missing');
@@ -93,7 +94,7 @@ async function plateCommand() {
       await snap(cfg.camera.url, join(rest[0], `plate-${at}-${String(i).padStart(2, '0')}.jpg`));
     }
     console.log(`${n} pictures saved in ${rest[0]}`);
-  } else if (sub === 'check') console.log(JSON.stringify(await plate.check()));
+  } else if (sub === 'check') { await lightOn(); console.log(JSON.stringify(await plate.check())); }
   else throw new Error('usage: plate snap|reference|prove|check');
   return 0;
 }

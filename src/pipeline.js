@@ -57,7 +57,7 @@ export class Pipeline {
 
   // One pass. The timer calls this every two minutes; everything it needs to remember is on disk.
   async tick() {
-    this.raised = [];
+    this.raised = []; this.lit = undefined;
     if (this.ha) await this.commands();
     let status = null;
     if (this.cfg.printer.host) {
@@ -104,8 +104,15 @@ export class Pipeline {
     if (this.state.active?.type === 'print' && !this.state.hold) return; // pressed while a print runs, so it says nothing about the plate after it
     this.plate.forgetLastPrint(); this.state.needPicture = false;
   }
+  // The empty-plate pictures were taken with the printer's light on, so a picture without it proves nothing. Asked once a pass.
+  async light() {
+    if (this.lit === undefined) {
+      try { if (await this.printer.light()) await new Promise((r) => setTimeout(r, this.cfg.camera.lightMs)); this.lit = true; } catch (e) { this.lit = false; this.say('light_not_on', { error: e.message }); }
+    }
+    return this.lit;
+  }
   // The plate as the last print left it, finished or not. Nothing prints until there is one, or someone says the plate is clear.
-  async picture() { if (this.state.needPicture && await this.plate.rememberLastPrint()) this.state.needPicture = false; return !this.state.needPicture; }
+  async picture() { if (this.state.needPicture && await this.light() && await this.plate.rememberLastPrint()) this.state.needPicture = false; return !this.state.needPicture; }
 
   // Keep track of whatever we last sent to the printer.
   async follow(status) {
@@ -252,6 +259,7 @@ export class Pipeline {
     j.why = ready.block[0] || ready.wait[0];
     if (ready.block.length) { this.alert(`Job ${id} is waiting: ${ready.block[0]}.`); return null; }
     if (ready.wait.length) { this.say('waiting', { job: id, why: ready.wait[0] }); return null; }
+    if (!(await this.light())) { j.why = 'the printer light could not be confirmed on, so the camera cannot check the plate'; this.alert(`Job ${id} is waiting: ${j.why}.`); return { verdict: 'unknown', why: j.why }; }
     if (!(await this.picture())) { this.alert(`Job ${id} is waiting: the camera could not take its picture of the last print.`); return null; }
 
     const plate = await this.plate.check({ useLastPrint: s.cycledFor !== id });

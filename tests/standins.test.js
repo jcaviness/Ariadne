@@ -69,6 +69,15 @@ test('pause: only our own print, only while it prints', opt, async () => {
   assert.equal(!!(await new Printer(cfg()).pause('ours')), true); assert.deepEqual(got, ['pause']);
   assert.equal(await new Printer(cfg()).pause('ours'), false); assert.deepEqual(got, ['pause']); c.end();
 });
+test('light: sent only when it is off, and believed only when the printer says so', opt, async () => {
+  const c = await Mqtt.connect({ host: '127.0.0.1', port: MQTTS, username: 'bblp', password: CODE, clientId: 'lit-printer', tlsCheck: () => {} }), got = [];
+  let mode = 'off', deaf = true;
+  c.on('message', (_t, p) => { const m = JSON.parse(p); if (m.system) { got.push(m.system); if (!deaf) mode = 'on'; } c.publish(`device/${SERIAL}/report`, { print: { ...report.print, lights_report: [{ node: 'chamber_light', mode }] } }); });
+  await c.subscribe(`device/${SERIAL}/request`);
+  await assert.rejects(new Printer(cfg()).light(), /did not confirm/); deaf = false;
+  assert.equal(await new Printer(cfg()).light(), true); assert.deepEqual([got[1].command, got[1].led_node, got[1].led_mode], ['ledctrl', 'chamber_light', 'on']);
+  assert.equal(await new Printer(cfg()).light(), false); assert.equal(got.length, 2); c.end();
+});
 test('upload and start: one file, one start command, right slot', opt, async () => {
   const files = {}, p = await fakePrinter(), srv = await ftpsServer(files);
   try {

@@ -46,6 +46,18 @@ export class Printer {
     });
   }
 
+  // Turns the printer's own light on and waits until the printer says it is. True when it was off before, so the camera needs a moment.
+  light() {
+    const on = (r) => (r.lights_report || []).some((l) => l.node === 'chamber_light' && l.mode === 'on');
+    return this.withMqtt(async ({ report, waitFor, send }) => {
+      if (!(await waitFor((r) => r.gcode_state && r.bed_temper !== undefined, 10000))) throw new Error('The printer sent no full status');
+      if (on(report)) return false;
+      await send('system', { command: 'ledctrl', led_node: 'chamber_light', led_mode: 'on', led_on_time: 500, led_off_time: 500, loop_times: 1, interval_time: 1000 });
+      if (!(await waitFor(on, 10000))) throw new Error('The printer did not confirm that its light is on');
+      return true;
+    });
+  }
+
   // Only our own print, and only while it is printing. True once the printer itself says it is paused.
   pause(title) {
     return this.withMqtt(async ({ report, waitFor, send }) => {
