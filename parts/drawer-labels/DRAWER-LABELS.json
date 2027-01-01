@@ -1,0 +1,9 @@
+{
+  "job_id": "DRAWER-LABELS",
+  "part_name": "Drawer labels 1A to 6A, 1B to 5B",
+  "source_file": "drawer_labels.scad",
+  "mode": "lan_dev_direct",
+  "filament": { "type": "PLA" },
+  "layer_height_mm": 0.2,
+  "infill_pct": 15
+}

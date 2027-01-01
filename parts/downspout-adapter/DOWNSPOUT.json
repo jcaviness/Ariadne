@@ -1,0 +1,9 @@
+{
+  "job_id": "DOWNSPOUT",
+  "part_name": "Downspout to 4 inch drain pipe",
+  "source_file": "downspout_adapter.scad",
+  "mode": "lan_dev_direct",
+  "filament": { "type": "PETG" },
+  "layer_height_mm": 0.2,
+  "infill_pct": 20
+}

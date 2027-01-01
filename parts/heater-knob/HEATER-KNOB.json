@@ -1,0 +1,9 @@
+{
+  "job_id": "HEATER-KNOB",
+  "part_name": "Heater lever knob, three to try",
+  "source_file": "heater_knob.scad",
+  "mode": "lan_dev_direct",
+  "filament": { "type": "PLA" },
+  "layer_height_mm": 0.2,
+  "infill_pct": 15
+}
