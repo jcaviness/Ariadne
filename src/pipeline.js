@@ -200,7 +200,7 @@ export class Pipeline {
     if (a.type === 'cycle') {
       if (this.state.hold) return;
       if (!status.idle) this.alert('The printer is busy, although only a plate swap was sent to it.');
-      else if (a.ran || this.now() - a.at >= SWAP_MS) await this.arrived(a);
+      else if (a.ran || this.now() - a.at >= SWAP_MS) await this.arrived(a, status);
       return;
     }
     if (status.job !== a.title) {
@@ -241,7 +241,7 @@ export class Pipeline {
       this.state.plates = Math.max(0, this.state.plates - 1);
       const swap = this.state.active = { type: 'cycle', jobId: a.jobId, at: this.now(), ran: true, unseen: this.state.jobs[a.jobId].phase === 'unseen' }; this.cleared(); this.save();
       await this.archive(a.jobId);
-      await this.arrived(swap);
+      await this.arrived(swap, status);
       return;
     }
     const end = await this.ended(a);
@@ -359,8 +359,12 @@ export class Pipeline {
   }
 
   // A swap should have put a new plate on the bed. Only the camera can tell.
-  async arrived(a) {
+  async arrived(a, status = null) {
     const s = this.state;
+    if (status && (status.error || status.seriousHms)) {
+      this.hold(`the printer reported an error after the plate swap (${status.error ? `code ${status.error}` : 'warning'})`);
+      return;
+    }
     if (!(await this.light())) { this.alert('The plate was swapped, but the printer light could not be confirmed on, so the camera cannot check the new one.'); if (a.unseen) this.alert(unseen(a)); return; }
     const front = await this.gone(a);
     if (front) { this.hold(`${front}. Nothing else starts until it is gone`); return; }
@@ -372,6 +376,11 @@ export class Pipeline {
       if (plate.verdict === 'clear') break;
     }
     if (plate.verdict !== 'clear') { this.hold(`${a.ran ? 'the new plate did not pass the check' : 'the plate swap did not run, or the new plate did not pass the check'} (${plate.why}).${plate.verdict === 'occupied' ? ' The old plate may still be on the bed.' : ''} Check the number of spare plates too`); return; }
+    // Strictly gated auto-teach: swap completed with no fault, printer reports no error, old plate is gone, new plate arrived clear.
+    if (!s.hold && (!status || (status.idle && !status.error && !status.seriousHms)) && this.plate.teachClear) {
+      const taught = await this.plate.teachClear();
+      if (taught) this.say('plate_taught', { views: taught });
+    }
     this.moved(a);
     Object.assign(s, { active: null, fresh: true, occupiedAt: null }); this.cleared();
     this.say('plate_swapped', { plates: s.plates });

@@ -439,3 +439,44 @@ test('transient unknown plate check right after a swap retries and continues wit
   const t = await r.tick();
   assert.equal(t.state.hold, null); assert.equal(t.state.plates, 2);
 });
+
+test('auto-teach adds a reference after a clean swap (gone + arrived clear + no error)', async () => {
+  const r = rig({ verdicts: ['clear', 'clear'] });
+  await r.tick(); r.rest(); await r.tick(); r.finish();
+  const t = await r.tick();
+  assert.equal(t.state.hold, null);
+  assert.equal(r.plate.taught, 1);
+});
+
+test('auto-teach never adds a reference on a faulted swap', async () => {
+  const { r } = await lost({ status: {} }, { lostLine: true });
+  for (let i = 0; i < 3; i++) await r.tick(5);
+  assert.equal(r.plate.taught, 0);
+});
+
+test('auto-teach never adds a reference when the old plate is not gone', async () => {
+  for (const fronts of [['occupied', 'occupied'], ['unknown']]) {
+    const r = await underway(); r.fronts = [...fronts]; r.finish();
+    const t = await r.tick();
+    assert.ok(t.state.hold);
+    assert.equal(r.plate.taught, 0);
+  }
+});
+
+test('auto-teach never adds a reference on a mis-seated or unsure arrival', async () => {
+  for (const second of ['occupied', 'unknown']) {
+    const r = rig({ verdicts: ['clear', second] });
+    await r.tick(); r.rest(); await r.tick(); r.finish();
+    const t = await r.tick();
+    assert.ok(t.state.hold);
+    assert.equal(r.plate.taught, 0);
+  }
+});
+
+test('auto-teach never adds a reference when the printer reports an error after the swap', async () => {
+  const r = rig({ verdicts: ['clear', 'clear'] });
+  await r.tick(); r.rest(); await r.tick(); r.finish(); r.now.error = 5;
+  const t = await r.tick();
+  assert.ok(t.state.hold);
+  assert.equal(r.plate.taught, 0);
+});

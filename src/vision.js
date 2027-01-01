@@ -428,23 +428,55 @@ export class PlateCheck {
   }
 
   async check({ useLastPrint = true } = {}) {
+    this._lastClear = null;
     if (!this.setup.views.plate) return { verdict: 'unknown', why: 'plate check is not set up' };
-    const verdicts = [];
+    const verdicts = [], frames = {};
     let offline = null;
     for (const view of this.cameras) {
       const seen = [], places = this.places(view).map((v) => { const lp = `${v}-last-print.rgb`; return [v, useLastPrint && existsSync(join(this.dir, lp)) ? this.image(lp) : null]; });
+      let lastBest = null;
       try {
         for (let i = 0; i < this.cfg.camera.samples; i++) {
           if (i) await new Promise((r) => setTimeout(r, this.cfg.camera.gapMs));
-          const at = [];
-          for (const [v, last] of places) at.push(this.judge(v, await this.grab(v, this.setup.views[v].box), last));
-          seen.push({ view, ...atPlace(at) });
+          const at = [], grabbed = {};
+          for (const [v, last] of places) {
+            const img = await this.grab(v, this.setup.views[v].box);
+            grabbed[v] = img;
+            at.push({ place: v, ...this.judge(v, img, last) });
+          }
+          const best = atPlace(at);
+          if (best.verdict === 'clear' && best.place) lastBest = { place: best.place, img: grabbed[best.place] };
+          seen.push({ view, ...best });
         }
       } catch (e) { offline = { view, verdict: 'unknown', why: e.message }; continue; }
-      verdicts.push(combine(seen));
+      const combined = combine(seen);
+      if (combined.verdict === 'clear' && lastBest) frames[lastBest.place] = lastBest.img;
+      verdicts.push(combined);
     }
     // Each view is proven on its own, so one may stand in while the other is offline. When both answer they must agree.
-    return verdicts.length ? combine(verdicts) : offline;
+    const out = verdicts.length ? combine(verdicts) : offline;
+    if (out?.verdict === 'clear' && Object.keys(frames).length) this._lastClear = frames;
+    return out;
+  }
+
+  // Save the just-verified clear frame of a newly arrived spare plate as an empty reference without undoing proof.
+  // Caller must gate strictly on a fault-free swap, confirmed-gone old plate, confirmed-clear arrival, and no printer error.
+  teachClear(maxRefs = 60) {
+    if (!this.ready || !this._lastClear) return null;
+    const frames = this._lastClear;
+    this._lastClear = null;
+    const added = [];
+    for (const [viewName, img] of Object.entries(frames)) {
+      const v = this.setup.views[viewName];
+      if (!v || !v.plate || v.refs.length >= maxRefs) continue;
+      const file = `${viewName}-clear-${v.refs.length + 1}.rgb`;
+      this.store(file, img);
+      v.refs.push(file);
+      v.plates.push(v.plate);
+      added.push(viewName);
+    }
+    if (added.length) this.save();
+    return added.length ? added : null;
   }
 
   // Every picture has to show the spot empty.
