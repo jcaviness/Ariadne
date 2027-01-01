@@ -34,3 +34,10 @@ Look at three more things, since the drawing cannot know them:
 - whether the rails show in the plate camera's picture of the front. If they do, teach that view again (`plate reference front`) and prove it before anything prints
 
 If the design refuses with "too close to the edge", the plate already drops clear and no rails are needed. If it says "only N degrees steep", moving the printer closer to the edge of the bench helps more than any part. The job files ask for PLA; PETG, which bends before it breaks, is better when some is loaded. Fix them to the bench with strong tape or screws. They stand lower than the ramp, so a plate always steps down onto them.
+
+## articulated-toys: print-in-place flexi toys
+
+Three original parametric OpenSCAD print-in-place articulated toys designed for toddlers (chunky segments >= 32 mm, captive horizontal-bar hinges that cannot pop apart, no sharp spikes or small break-off pieces, zero supports, flat on Z=0, parametric `clearance = 0.35` mm for the A1 mini at 0.2 mm layers).
+
+- **TOY-3 (Articulated caterpillar)** and **TOY-4 (Articulated whale)**: a two-plate set (`articulated-toys`) in blue PLA so both print from one slot without a color change.
+- **TOY-5 (Flexi dinosaur)**: standalone job in red PLA.
