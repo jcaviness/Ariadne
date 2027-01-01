@@ -42,3 +42,64 @@ Three original parametric OpenSCAD print-in-place articulated toys designed for 
 - **TOY-3 (Articulated caterpillar)** and **TOY-4 (Articulated whale)**: a two-plate set (`articulated-toys`) in blue PLA so both print from one slot without a color change.
 - **TOY-5 (Flexi dinosaur)**: standalone job in red PLA.
 - All three set `"brim": "none"`. A brim would glue the links to each other, and a plate that failed is otherwise sliced again with one. Every link stands on a wide foot of its own, so none is needed. Keep this in any jointed design.
+
+## tube-tool: ready to print
+
+Gets a broken piece of filament out of a feed tube, the way Bambu describes it: a length of good filament pushes the piece out of the far end. The squeeze grip holds the filament and lets go by itself; the guide sits on the end of the tube and keeps the filament from bending. Do it with the printer idle.
+
+1. Take the tube off at both ends: press the ring on the connector down and pull the tube out.
+2. Cut the end of about 1 m of spare filament square. Thread it through the hole at the back of the grip and out between the jaws.
+3. Push the tube into the narrow end of the guide, and the filament into the wide end.
+4. Squeeze, push in about an inch, let go, slide the grip back, and repeat until the broken piece drops out of the far end.
+
+If the piece is in the hub where the four tubes meet, take the tubes off there and push straight into the hub the same way. No metal rods: they scratch the lining of the tube.
+
+- Size: 92 x 62 x 32 mm for both pieces, PLA. Made for tube of 4 mm outside and 2.5 mm inside.
+
+## corner-stops: ready to print
+
+Four stops that hold the printer where it stands, so that a nudge does not mean teaching the plate check again. Push one up against each corner of the base and fix it with strong double-sided tape or two screws. Move nothing while doing it. At the front, leave a stop off if a plate on its way out would touch it. Nothing had to be measured.
+
+- Size: 142 x 142 x 16 mm for all four, PLA.
+
+## drawer-labels: ready to print
+
+Eleven labels, 1A to 6A and 1B to 5B, 54 x 22 x 3 mm each, flat backs for tape. A paint marker drawn over the raised letters makes them stand out.
+
+- Size: 168 x 97 x 3 mm for all, PLA.
+
+## battery-brackets: ready to print
+
+Wall brackets for Ryobi 18V ONE+ batteries, two to a battery. The stem hangs between the two and the shoulders rest on them; the arms climb a little, so that the battery leans to the wall. Nothing had to be measured: screw the first bracket to a stud or board, hold a battery against it, and mark the second one with a few millimetres to spare.
+
+- Size: 145 x 145 x 16 mm for four, which hold two batteries. PLA; not for a place that gets hot, such as a car or a window in the sun.
+
+## switch-extender: ready to print
+
+A slide that hangs 11 cm below a light switch and moves its lever. For the toggle kind with a small lever, not the flat rocker kind. Switch the breaker off first. Take out the cover plate's two screws, put the slide in the guide and both over the lever, and put the same two screws back through the guide; if they no longer bite, use screws 1/4 inch longer. Nothing small can come off. It fits beside another switch in the same box.
+
+- Size: 118 x 175 x 9 mm for two sets, PLA.
+
+## downspout-adapter: ready to print, needs PETG
+
+From a 2 x 3 inch downspout to 4 inch drain pipe. The downspout goes into the top and the round end goes into the pipe. Two holes take the downspout's own short screws. For a 3 x 4 inch downspout, change the two `spout_` sizes.
+
+- Size: 110 x 110 x 132 mm, PETG, because PLA goes soft in the sun.
+
+## hose-guide: ready to print, needs PETG
+
+Two smooth posts on spikes for the corners of garden beds, so that a dragged hose slides round them. Push the spike through the post into soft ground, or use 1/2 inch rebar in the same hole. Keep them inside the bed, where no mower drives.
+
+- Size: 168 x 117 x 56 mm for two, PETG.
+
+## paver-spacers: ready to print
+
+Twelve spacers to use again and again. One end is 3 mm, the other 4.8 mm, the widest joint the paver makers' guide allows. On a curve, set the narrow end at the inside edge; if the wide end drops in loose at the outside edge, that paver needs a cut. Pull them out before the joint sand goes in.
+
+- Size: 130 x 165 x 14 mm for all, PLA.
+
+## heater-knob: measure first
+
+The heater lever knob of a Triumph Spitfire MkIV or 1500, as a test fit before paying for metal ones. No source gives the size of the lever, so the design refuses until `lever_wide` and `lever_thick` are filled in at the top of the file. It then makes three: one dot is the tightest, three dots the loosest. The old grub screw goes in the side.
+
+- Size: 82 x 13 x 21 mm for three, PLA.
