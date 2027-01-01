@@ -480,3 +480,38 @@ test('auto-teach never adds a reference when the printer reports an error after 
   assert.ok(t.state.hold);
   assert.equal(r.plate.taught, 0);
 });
+
+test('post-swap front check waits up to 30 min when occluded by a person/motion, then proceeds and teaches once clear', async () => {
+  const r = rig({ verdicts: ['clear', 'clear'] });
+  r.send('ZZ-2');
+  r.fronts = [
+    { verdict: 'unknown', away: true, why: 'camera or bed is not where it was when the check was set up' },
+    { verdict: 'unknown', away: true, why: 'camera or bed is not where it was when the check was set up' },
+    'clear',
+  ];
+  await r.tick(); r.rest(); await r.tick(); r.finish();
+  let t = await r.tick();
+  assert.equal(t.state.hold, null, 'does not hard-hold while occluded');
+  assert.equal(r.plate.taught, 0, 'does not teach while occluded');
+  assert.match(t.state.alert, /Waiting to verify the plate swap/);
+  t = await r.tick(10);
+  assert.equal(t.state.hold, null, 'still waiting within 30 min');
+  assert.equal(r.plate.taught, 0);
+  t = await r.tick(5);
+  assert.equal(t.state.hold, null, 'recovers once clear');
+  assert.equal(r.plate.taught, 1, 'auto-teaches once confirmed gone + arrived clear');
+  assert.deepEqual(r.kinds(), ['print', 'print'], 'next job starts automatically');
+});
+
+test('post-swap occlusion hard-holds after 30 minutes and never teaches', async () => {
+  const occ = { verdict: 'unknown', why: 'something is in view near the plate' };
+  const r = rig({ verdicts: ['clear', occ] });
+  await r.tick(); r.rest(); await r.tick(); r.finish();
+  let t = await r.tick();
+  assert.equal(t.state.hold, null); assert.equal(r.plate.taught, 0);
+  t = await r.tick(20);
+  assert.equal(t.state.hold, null); assert.equal(r.plate.taught, 0);
+  t = await r.tick(15);
+  assert.ok(t.state.hold, 'hard-holds after 30 min window');
+  assert.equal(r.plate.taught, 0, 'never teaches when hard-held');
+});
