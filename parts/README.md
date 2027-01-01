@@ -45,16 +45,16 @@ Three original parametric OpenSCAD print-in-place articulated toys designed for 
 
 ## tube-tool: ready to print
 
-Gets a broken piece of filament out of a feed tube, the way Bambu describes it: a length of good filament pushes the piece out of the far end. The squeeze grip holds the filament and lets go by itself; the guide sits on the end of the tube and keeps the filament from bending. Do it with the printer idle.
+Gets a broken piece of filament out of a feed tube, the way Bambu describes it: a length of good filament pushes the piece out of the far end. The squeeze grip holds the filament and lets go by itself; the guide sits on the end of the tube and keeps the filament from bending. The flat tool with the open sleeve releases the collar that holds the tube. Do it with the printer idle.
 
-1. Take the tube off at both ends: press the ring on the connector down and pull the tube out.
+1. Take the tube off at both ends. Slide the open sleeve round the tube from the side, sleeve pointing at the connector. Push the tube in a little, press the black collar down with your thumb close to the sleeve, and pull the tube out with the other hand. At the print head, come in from the outside corner.
 2. Cut the end of about 1 m of spare filament square. Thread it through the hole at the back of the grip and out between the jaws.
 3. Push the tube into the narrow end of the guide, and the filament into the wide end.
 4. Squeeze, push in about an inch, let go, slide the grip back, and repeat until the broken piece drops out of the far end.
 
 If the piece is in the hub where the four tubes meet, take the tubes off there and push straight into the hub the same way. No metal rods: they scratch the lining of the tube.
 
-- Size: 92 x 62 x 32 mm for both pieces, PLA. Made for tube of 4 mm outside and 2.5 mm inside.
+- Size: 92 x 79 x 32 mm for all three pieces, PLA. Made for tube of 4 mm outside and 2.5 mm inside. The thin sleeve is sized from a photo of the hub, where the tubes stand about 6 mm apart; `wall` and `slot` change it.
 
 ## corner-stops: ready to print
 
