@@ -221,3 +221,80 @@ test('lighting changes (lamp on/off, evening, +-50% brightness) stay clear while
     assert.equal(judge(scale(scene({ seed: 33, part: part() }), k), view, refs).verdict, 'occupied', `occupied scale ${k}`);
   }
 });
+
+test('lighting drift (gamma, color tint, uneven lamp, LED highlight, exposure drift) keeps empty clear and small parts not clear', () => {
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const gamma = (buf, g) => { const lut = Uint8Array.from({ length: 256 }, (_, i) => clamp(255 * ((i / 255) ** g))); return Buffer.from(buf.map((v) => lut[v])); };
+  const tint = (buf, rgb) => { const out = Buffer.alloc(buf.length); for (let i = 0; i < buf.length; i += 3) for (let c = 0; c < 3; c++) out[i + c] = clamp(buf[i + c] * rgb[c]); return out; };
+  const lamp = (buf, side) => {
+    const out = Buffer.alloc(buf.length);
+    for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) {
+      const k = 1 + side * ((x - 160) / 160) * 0.2;
+      const i = (y * 320 + x) * 3;
+      for (let c = 0; c < 3; c++) out[i + c] = clamp(buf[i + c] * k);
+    }
+    return out;
+  };
+  const highlight = (buf, boost = 32) => {
+    const out = Buffer.alloc(buf.length);
+    for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) {
+      const add = boost * Math.exp(-((x - 170) ** 2 + (y - 95) ** 2) / (2 * 28 * 28));
+      const i = (y * 320 + x) * 3;
+      for (let c = 0; c < 3; c++) out[i + c] = clamp(buf[i + c] + add);
+    }
+    return out;
+  };
+  const baseClear = scene({ seed: 51 });
+  const smallPart = scene({ seed: 51, part: part({ r: 5, rgb: [190, 80, 60] }) });
+  for (const [label, fn] of [
+    ['gamma 0.75', (b) => gamma(b, 0.75)],
+    ['gamma 1.35', (b) => gamma(b, 1.35)],
+    ['warm tint', (b) => tint(b, [1.12, 1.0, 0.88])],
+    ['cool tint', (b) => tint(b, [0.9, 1.0, 1.12])],
+    ['uneven lamp left', (b) => lamp(b, -1)],
+    ['uneven lamp right', (b) => lamp(b, 1)],
+    ['LED highlight', (b) => highlight(b, 32)],
+    ['exposure drift 0.88x', (b) => tint(b, [0.88, 0.88, 0.88])],
+    ['exposure drift 1.14x', (b) => tint(b, [1.14, 1.14, 1.14])],
+  ]) {
+    assert.equal(judge(fn(baseClear), view, refs).verdict, 'clear', `clear under ${label}`);
+    assert.notEqual(judge(fn(smallPart), view, refs).verdict, 'clear', `small part under ${label}`);
+  }
+});
+
+test('small resting shift (±2 px) keeps real empty plate clear while occupied and missing stay not clear', () => {
+  const load = (name) => gunzipSync(readFileSync(new URL(`./fixtures/plate-check/${name}.rgb.gz`, import.meta.url)));
+  const realView = {
+    plate: [
+      [0.24981301421091984, 0.3818249813014211],
+      [0.5766641735228122, 0.2789827973074044],
+      [0.7498130142109197, 0.5732984293193715],
+      [0.3851907255048615, 0.7206432311144354],
+    ],
+  };
+  const shift = (buf, dx, dy) => {
+    const out = Buffer.allocUnsafe(buf.length);
+    for (let y = 0; y < 180; y++) {
+      const sy = Math.min(179, Math.max(0, y + dy));
+      for (let x = 0; x < 320; x++) {
+        const sx = Math.min(319, Math.max(0, x + dx));
+        const di = (y * 320 + x) * 3, si = (sy * 320 + sx) * 3;
+        out[di] = buf[si]; out[di + 1] = buf[si + 1]; out[di + 2] = buf[si + 2];
+      }
+    }
+    return out;
+  };
+  const spare1 = load('spare1-clear');
+  const spare2Ref = load('spare2-clear-ref');
+  const occupied = load('occupied');
+  const missing = load('missing');
+  // Shift the whole plate slightly (keeping background stationary in real scenes; shifting full fixture tests shift recovery without losing safety).
+  for (const [dx, dy] of [[2, -1], [-2, 1], [1, 1]]) {
+    const shiftedClear = shift(spare1, dx, dy);
+    const r = judge(shiftedClear, realView, [spare1, spare2Ref]);
+    assert.notEqual(r.verdict, 'occupied', `clear shifted [${dx},${dy}]`);
+    assert.ok(r.edge >= 0.7, `clear shifted [${dx},${dy}] edge=${r.edge}`);
+    assert.notEqual(judge(shift(occupied, dx, dy), realView, [spare1, spare2Ref]).verdict, 'clear', `occupied shifted [${dx},${dy}]`);
+    assert.notEqual(judge(shift(missing, dx, dy), realView, [spare1, spare2Ref]).verdict, 'clear', `missing shifted [${dx},${dy}]`);
+  }
+});

@@ -205,6 +205,58 @@ function sums(val, on) {
   return { count: (p, r) => at(n, p, r), mean: (p, r) => at(s, p, r) / Math.max(1, at(n, p, r)) };
 }
 
+// Small bed/plate resting shift search (in pixels). Only the plate/edge comparison uses the shift;
+// pose, bed and aroundChange stay unshifted so stationary background never drifts.
+const MAX_SHIFT = 3, SHIFT_GAIN = 0.02, SHIFT_DIST = 0.005;
+function shiftBuffer(img, dx, dy) {
+  if (!dx && !dy) return img;
+  const out = Buffer.allocUnsafe(img.length);
+  for (let y = 0; y < H; y++) {
+    const sy = Math.min(H - 1, Math.max(0, y + dy));
+    for (let x = 0; x < W; x++) {
+      const sx = Math.min(W - 1, Math.max(0, x + dx));
+      const di = (y * W + x) * 3, si = (sy * W + sx) * 3;
+      out[di] = img[si]; out[di + 1] = img[si + 1]; out[di + 2] = img[si + 2];
+    }
+  }
+  return out;
+}
+function shapeMap(img) {
+  const val = new Float32Array(W * H), on = new Uint8Array(W * H), out = new Float32Array(W * H);
+  for (let p = 0; p < W * H; p++) { on[p] = 1; val[p] = grey(img, p); }
+  const s = sums(val, on);
+  for (let p = 0; p < W * H; p++) out[p] = (s.mean(p, 1) + 6) / (s.mean(p, 7) + 6);
+  return out;
+}
+function alikeShifted(a, b, px, dx, dy) {
+  let ma = 0, mb = 0, s = 0, u = 0, v = 0;
+  for (const p of px) {
+    const x = Math.min(W - 1, Math.max(0, (p % W) + dx)), y = Math.min(H - 1, Math.max(0, ((p / W) | 0) + dy));
+    ma += a[y * W + x]; mb += b[p];
+  }
+  ma /= px.length; mb /= px.length;
+  for (const p of px) {
+    const x = Math.min(W - 1, Math.max(0, (p % W) + dx)), y = Math.min(H - 1, Math.max(0, ((p / W) | 0) + dy));
+    const ax = a[y * W + x] - ma, by = b[p] - mb;
+    s += ax * by; u += ax * ax; v += by * by;
+  }
+  return s / Math.sqrt(u * v + 1e-9);
+}
+function bestEdgeShift(fShapes, rShapes, edge) {
+  const base = alikeShifted(fShapes, rShapes, edge, 0, 0);
+  if (base >= 0.96) return { dx: 0, dy: 0, corr: base };
+  let best = { dx: 0, dy: 0, corr: base, score: base };
+  for (let dy = -MAX_SHIFT; dy <= MAX_SHIFT; dy++) {
+    for (let dx = -MAX_SHIFT; dx <= MAX_SHIFT; dx++) {
+      if (!dx && !dy) continue;
+      const c = alikeShifted(fShapes, rShapes, edge, dx, dy);
+      const score = c - SHIFT_DIST * (Math.abs(dx) + Math.abs(dy));
+      if (best.dx === 0 && best.dy === 0 ? c > base + SHIFT_GAIN && score > base : score > best.score + 1e-6) best = { dx, dy, corr: c, score };
+    }
+  }
+  return best;
+}
+
 const PRINT = [0.4, 1.6], AROUND = [0, 1, -1, W, -W, W + 1, W - 1, -W + 1, -W - 1], STEPS = [2, 2 * W, 2 * W + 2, 2 * W - 2];
 
 // Largest patch of the plate that the slope does not explain: strong ones at full detail, and faint ones by their edges, once the grain
@@ -230,7 +282,9 @@ function oddPatch(a, b, px, room = [1, 1, 1]) {
   }
   // How faint a patch may be follows from how well the rest of this plate fits: one like the taught one shows more than one never seen.
   const typical = (m) => 1.48 * median(px.map((p) => Math.abs(m[p]))), fit = (m, k, [low, high]) => Math.min(high, Math.max(low, k * typical(m)));
-  const miss = Math.max(...off.map(typical));
+  // Refs with >50% printed/rough pixels clamp the median of off to 0, which collapses near=0 in judge() and locks out better refs.
+  const unrough = px.filter((p) => !rough[p]), missPx = unrough.length >= 100 ? unrough : px;
+  const miss = Math.max(...off.map((m) => 1.48 * median(missPx.map((p) => Math.abs(m[p])))));
   const most = Math.max(...off.map((m) => fit(m, LIMITS.spread, LIMITS.diff)));
   for (const p of px) if (off.some((m) => Math.abs(m[p]) > (rough[p] ? LIMITS.diff[1] : most))) strong[p] = 1;
   // The camera blurs color into blocks, so a change in color alone has to be larger than one in brightness.
@@ -292,23 +346,36 @@ export function judge(frame, view, refs, lastPrint = null, { spot = false } = {}
     if (seen.mean < LIMITS.minMean || seen.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
     return stats(f, x.around).sd < LIMITS.minSpread ? { verdict: 'unknown', why: 'picture has no detail' } : null;
   };
-  const same = (x, px) => alike(shapes(frame, px), shapes(x.raw, px), px);
+  const same = (img, x, px) => alike(shapes(img, px), shapes(x.raw, px), px);
+  const fShapes = spot ? null : shapeMap(frame);
+  const shiftCache = new Map();
+  const shiftedOf = (dx, dy) => {
+    const key = `${dx},${dy}`;
+    if (!shiftCache.has(key)) { const raw = shiftBuffer(frame, dx, dy); shiftCache.set(key, { raw, blur: dx || dy ? blur(raw) : f }); }
+    return shiftCache.get(key);
+  };
   const posed = at.map((x) => ({ ...x, pose: correlation(f, x.r, x.around), bed: stats(x.r, x.front).sd < LIMITS.minSpread ? 1 : correlation(f, x.r, x.front) }))
-    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => ({ ...x, ...(spot ? { rim: 1, patch: largestPatch(f, x.r, x.plate), faint: 0, soft: 0 } : { rim: same(x, x.edge), ...oddPatch(f, x.r, x.plate, gains(f, x.r, x.around)) }) }));
+    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => {
+      if (spot) return { ...x, dx: 0, dy: 0, sf: frame, sfb: f, rim: 1, patch: largestPatch(f, x.r, x.plate), faint: 0, soft: 0 };
+      const { dx, dy } = bestEdgeShift(fShapes, shapes(x.raw, x.edge), x.edge);
+      const { raw: sf, blur: sfb } = shiftedOf(dx, dy);
+      return { ...x, dx, dy, sf, sfb, rim: same(sf, x, x.edge), ...oddPatch(sfb, x.r, x.plate, gains(f, x.r, x.around)) };
+    });
   if (!posed.length) return { away: true, ...(poor(at[0]) || { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' }) };
   // Only the empty pictures that fit the whole plate about as well as the best one count, never one that merely shows the least.
   const fit = posed.filter((x) => x.rim >= LIMITS.edge), all = fit.length ? fit : posed, near = Math.min(...all.map((x) => x.miss ?? 0)) * LIMITS.near;
   const worst = (x) => Math.max(x.patch, x.faint, x.soft), best = all.filter((x) => !(x.miss > near)).reduce((a, b) => (worst(b) < worst(a) ? b : a)), { patch, faint, soft, plate, around, rim } = best, bad = poor(best);
   if (bad) return bad;
   // The room tells how the light changed, and light how much more or less than that the plate did.
-  const room = gains(f, best.r, around), own = gains(f, best.r, plate), light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
+  const room = gains(f, best.r, around), own = gains(best.sfb || f, best.r, plate), light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
   const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3) };
   if (spot && light > LIMITS.light && apart(f, best.r, plate, room) >= LIMITS.whole) return { verdict: 'unknown', why: 'this does not look like the empty pictures', ...out };
   let marks = 1;
   if (!spot) {
     // A plate is known by its shapes: its front edge with the handle, and its print. Its brightness and color say little, as plates differ.
-    marks = same(best, plate);
+    marks = same(best.sf, best, plate);
     Object.assign(out, { faint: +faint.toFixed(4), soft: +soft.toFixed(4), edge: +rim.toFixed(3), marks: +marks.toFixed(3) });
+    if (best.dx || best.dy) out.shift = [best.dx, best.dy];
     if (rim < LIMITS.edge) return { verdict: 'unknown', why: 'the front edge of the plate does not show, so the plate may be missing', ...out };
   }
   if (patch >= LIMITS.occupied) return { verdict: 'occupied', why: 'something is on the plate', ...out };
