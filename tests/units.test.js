@@ -306,3 +306,21 @@ test('the watch counts only once it told real strands from everything else with 
   assert.match(p([1, 1, 1, 1, 1], [...none, 0.5]).problems[0], /1 of 11 pictures that have none/); assert.equal(watchProven(cfg, box), false, 'a failed proof takes the old one away');
   assert.equal(p([1, 1, 1], none).ok, false); assert.equal(p([1, 1, 1, 1, 1], [0, 0]).ok, false);
 });
+
+test('printBounds extracts extruded XY footprint after layer change and cornerClear checks FIND margin', async () => {
+  const { printBounds } = await import('../src/gcode3mf.js');
+  const { cornerClear, FIND_POINT, FIND_MARGIN } = await import('../src/moves.js');
+  const gcode = [
+    '; prime line in the corner before layer change should be ignored',
+    'G90', 'M83', 'G1 X10 Y175 E5',
+    '; LAYER_CHANGE',
+    'G0 X50 Y60', 'G1 X130 Y60 E2', 'G1 X130 Y120 E2', 'G1 X50 Y120 E2', 'G1 X50 Y60 E2',
+    '; EXECUTABLE_BLOCK_END',
+  ].join('\n');
+  const b = printBounds(gcode);
+  assert.deepEqual(b, { minX: 50, maxX: 130, minY: 60, maxY: 120 });
+  assert.equal(cornerClear(b), true);
+  assert.equal(cornerClear({ minX: 10, maxX: 100, minY: 100, maxY: FIND_POINT.y - FIND_MARGIN }), false, 'within margin is unsafe');
+  assert.equal(cornerClear({ minX: 10, maxX: 100, minY: 100, maxY: FIND_POINT.y - FIND_MARGIN - 1 }), true, 'outside margin is clear');
+  assert.equal(cornerClear(null), false, 'unknown bounds are never clear');
+});

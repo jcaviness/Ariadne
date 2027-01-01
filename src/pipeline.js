@@ -4,7 +4,7 @@ import { log, readJson, writeJsonAtomic } from './util.js';
 import { parseJob } from './job.js';
 import { prepare } from './slicer.js';
 import { printerReady } from './gate.js';
-import { addSwap, checkSwapGcode, sha256 } from './gcode3mf.js';
+import { addSwap, checkSwapGcode, sha256, boundsFrom3mf } from './gcode3mf.js';
 import { liveProblems } from './config.js';
 import { decode } from './vision.js';
 import { watchProven } from './seen.js';
@@ -12,14 +12,15 @@ import { Detector, VIEW, look, strands, forget, watchBox } from './watch.js';
 import { statusText } from './status.js';
 import { pickSlot, spool, colorName } from './filament.js';
 import { plates, setIds, setView, clash, queue } from './sets.js';
-import { FIND, swapSteps, pushSteps } from './moves.js';
+import { FIND, FIND_POINT, FIND_MARGIN, cornerClear, swapSteps, pushSteps } from './moves.js';
 import { pauseText } from './printer.js';
 
 const GUIDE = new URL('../PRINTING.md', import.meta.url);
 // A job that is refused, or asks for filament that is not there, is for its sender to put right. The phone hears of it only after this long.
 const SENDER = 20 * 60000;
 
-const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, fresh: false, failures: 0, occupiedAt: null, alert: '', tries: 0, needPicture: false, pressed: {}, watch: {}, trays: null, page: {}, bad: {}, used: {}, sets: {} };
+const EMPTY = { jobs: {}, active: null, hold: null, plates: 0, fresh: false, failures: 0, occupiedAt: null, alert: '', tries: 0, needPicture: false, pressed: {}, watch: {}, trays: null, page: {}, bad: {}, used: {}, sets: {}, plateBounds: null };
+const LOOK_TRIES = 3;
 // Two looks at a plate that is not clear only count together when they are this close.
 const LOOKS = [60000, 10 * 60000];
 // Long enough for the moves of a swap that was sent by itself. The printer says nothing about them.
@@ -167,7 +168,20 @@ export class Pipeline {
 
   cleared() {
     if (this.state.active?.type === 'print' && !this.state.hold) return; // pressed while a print runs, so it says nothing about the plate after it
-    this.plate.forgetLastPrint(); this.state.needPicture = false;
+    this.plate.forgetLastPrint(); this.state.needPicture = false; this.state.plateBounds = null;
+  }
+  async pause(ms) { if (ms > 0) await new Promise((r) => setTimeout(r, ms)); }
+  retryMs() { return Math.min(this.cfg.watch?.gapMs ?? 0, 2000); }
+  lastBounds(id = null) {
+    if (this.state.plateBounds) return this.state.plateBounds;
+    const job = id ? this.state.jobs[id] : Object.values(this.state.jobs).filter((j) => j.startedAt).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))[0];
+    if (!job) return null;
+    if (job.bounds) return job.bounds;
+    if (job.file && existsSync(job.file)) {
+      const b = boundsFrom3mf(readFileSync(job.file));
+      if (b) { job.bounds = b; return b; }
+    }
+    return null;
   }
   // The empty-plate pictures were taken with the printer's light on, so a picture without it proves nothing. Asked once a pass.
   async light() {
@@ -186,7 +200,7 @@ export class Pipeline {
     if (a.type === 'cycle') {
       if (this.state.hold) return;
       if (!status.idle) this.alert('The printer is busy, although only a plate swap was sent to it.');
-      else if (a.ran || this.now() - a.at >= SWAP_MS) await this.arrived(a);
+      else if (a.ran || this.now() - a.at >= SWAP_MS) await this.arrived(a, status);
       return;
     }
     if (status.job !== a.title) {
@@ -210,9 +224,13 @@ export class Pipeline {
     if (status.state !== 'FINISH') {
       // IDLE can appear for a moment before a new job starts.
       if (status.state === 'IDLE' && this.now() - a.at < 3 * 60000) return;
-      if (this.state.jobs[a.jobId].phase === 'printing') this.close(a, { bad: a.stopping });
+      const why = a.stopping || 'print did not finish';
+      if (this.state.jobs[a.jobId].phase === 'printing') this.close(a, { bad: why });
       if (a.moved && !a.layer && await this.untouched()) return;
-      if (a.stopping && !a.end?.empty) { await this.dump(a.jobId, status, a.stopping); return; }
+      if (!a.end?.empty && (a.stopping || (this.cfg.cycler.enabled && this.state.plates > 0))) {
+        await this.dump(a.jobId, status, why);
+        return;
+      }
       await this.picture();
       this.hold(a.stopping ? `print ${a.jobId} failed: ${a.stopping}` : `print ${a.jobId} did not finish`);
       return;
@@ -223,7 +241,7 @@ export class Pipeline {
       this.state.plates = Math.max(0, this.state.plates - 1);
       const swap = this.state.active = { type: 'cycle', jobId: a.jobId, at: this.now(), ran: true, unseen: this.state.jobs[a.jobId].phase === 'unseen' }; this.cleared(); this.save();
       await this.archive(a.jobId);
-      await this.arrived(swap);
+      await this.arrived(swap, status);
       return;
     }
     const end = await this.ended(a);
@@ -341,14 +359,28 @@ export class Pipeline {
   }
 
   // A swap should have put a new plate on the bed. Only the camera can tell.
-  async arrived(a) {
+  async arrived(a, status = null) {
     const s = this.state;
+    if (status && (status.error || status.seriousHms)) {
+      this.hold(`the printer reported an error after the plate swap (${status.error ? `code ${status.error}` : 'warning'})`);
+      return;
+    }
     if (!(await this.light())) { this.alert('The plate was swapped, but the printer light could not be confirmed on, so the camera cannot check the new one.'); if (a.unseen) this.alert(unseen(a)); return; }
     const front = await this.gone(a);
     if (front) { this.hold(`${front}. Nothing else starts until it is gone`); return; }
-    const plate = await this.plate.check({ useLastPrint: false });
-    this.say('swap_check', { verdict: plate.verdict, why: plate.why });
+    let plate;
+    for (let i = 0; i < LOOK_TRIES; i++) {
+      if (i) await this.pause(this.retryMs());
+      plate = await this.plate.check({ useLastPrint: false });
+      this.say('swap_check', { attempt: i + 1, verdict: plate.verdict, why: plate.why });
+      if (plate.verdict === 'clear') break;
+    }
     if (plate.verdict !== 'clear') { this.hold(`${a.ran ? 'the new plate did not pass the check' : 'the plate swap did not run, or the new plate did not pass the check'} (${plate.why}).${plate.verdict === 'occupied' ? ' The old plate may still be on the bed.' : ''} Check the number of spare plates too`); return; }
+    // Strictly gated auto-teach: swap completed with no fault, printer reports no error, old plate is gone, new plate arrived clear.
+    if (!s.hold && (!status || (status.idle && !status.error && !status.seriousHms)) && this.plate.teachClear) {
+      const taught = await this.plate.teachClear();
+      if (taught) this.say('plate_taught', { views: taught });
+    }
     this.moved(a);
     Object.assign(s, { active: null, fresh: true, occupiedAt: null }); this.cleared();
     this.say('plate_swapped', { plates: s.plates });
@@ -384,9 +416,22 @@ export class Pipeline {
     if (ready || !step.gcode) return ready;
     if (((now.homed ? 7 : now.known || 0) & (step.needs || 0)) !== (step.needs || 0)) return 'the printer did not find its position';
     if (!step.look) return null;
-    const seen = await this.light() ? await this.plate.lookAt('corner') : { verdict: 'unknown', why: 'the printer light could not be confirmed on' };
-    this.say('corner_check', { verdict: seen.verdict, why: seen.why });
-    return seen.verdict === 'clear' ? null : `the camera does not show the corner empty where the nozzle would touch down (${seen.why})`;
+    let seen = { verdict: 'unknown', why: 'the camera was never shown the empty corner' };
+    if (this.plate.corner) {
+      for (let i = 0; i < LOOK_TRIES; i++) {
+        if (i) await this.pause(this.retryMs());
+        seen = await this.light() ? await this.plate.lookAt('corner') : { verdict: 'unknown', why: 'the printer light could not be confirmed on' };
+        this.say('corner_check', { attempt: i + 1, verdict: seen.verdict, why: seen.why });
+        if (seen.verdict === 'clear') return null;
+      }
+    }
+    if (seen.verdict === 'occupied') return `the camera does not show the corner empty where the nozzle would touch down (${seen.why})`;
+    const bounds = this.lastBounds();
+    if (cornerClear(bounds)) {
+      this.say('corner_clear_by_footprint', { bounds, point: FIND_POINT, margin: FIND_MARGIN, camera: seen.why });
+      return null;
+    }
+    return `the camera does not show the corner empty where the nozzle would touch down (${seen.why}${bounds ? '; print footprint overlaps the corner' : ''})`;
   }
 
   async see() { return this.detector.score(await this.frame(this.cfg.camera.url, { box: watchBox(this.plate.setup?.views.plate?.box), size: [VIEW, VIEW] })); }
@@ -404,8 +449,13 @@ export class Pipeline {
     if (!(await this.light())) return { wait: 'the printer light could not be confirmed on' };
     try { if (await this.messy()) return { bad: 'loose strands are on the plate' }; } catch (e) { return { wait: e.message }; }
     if (w.title === a.title && w.last === 'pause' && !w.paused) return { bad: 'the camera saw loose strands while it printed' };
-    const plate = await this.plate.check({ useLastPrint: false });
-    this.say('end_check', { job: a.jobId, verdict: plate.verdict, why: plate.why });
+    let plate;
+    for (let i = 0; i < LOOK_TRIES; i++) {
+      if (i) await this.pause(this.retryMs());
+      plate = await this.plate.check({ useLastPrint: false });
+      this.say('end_check', { job: a.jobId, attempt: i + 1, verdict: plate.verdict, why: plate.why });
+      if (plate.verdict === 'clear' || plate.verdict === 'occupied') break;
+    }
     // Not sure is not the same as printed.
     if (plate.verdict !== 'clear' && plate.verdict !== 'occupied') return { unsure: plate.why };
     return plate.verdict === 'clear' ? { bad: 'the plate looks empty, so the part is not where it was printed', empty: true } : {};
@@ -497,7 +547,7 @@ export class Pipeline {
     await this.store.put('Sliced', `${id}.slice_report.json`, Buffer.from(JSON.stringify(report, null, 2)));
     const files2 = [f, src], name = String(job.part_name || '').replace(/\s+/g, ' ').slice(0, 60), since = this.now(), old = job.replaces !== id && this.state.jobs[job.replaces];
     if (old && ['ready', 'dry_run_ok', 'rejected'].includes(old.phase)) old.phase = 'replaced';
-    this.state.jobs[id] = !r.ok ? { hash, name, phase: 'rejected', errors: r.errors, files: files2, since, set: no ? undefined : job.set } : { hash, name, phase: job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live' ? 'dry_run_ok' : 'ready', live: this.cfg.mode === 'live', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, grams: r.sliced?.grams, set: job.set, since };
+    this.state.jobs[id] = !r.ok ? { hash, name, phase: 'rejected', errors: r.errors, files: files2, since, set: no ? undefined : job.set } : { hash, name, phase: job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live' ? 'dry_run_ok' : 'ready', live: this.cfg.mode === 'live', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, grams: r.sliced?.grams, bounds: r.sliced?.bounds || null, set: job.set, since };
     this.save();
     if (old?.phase === 'replaced') await this.archive(job.replaces);
     if (r.ok) this.say('sliced', { job: id, minutes: r.sliced?.minutes, mode: job.mode });
@@ -565,7 +615,7 @@ export class Pipeline {
     let sent = false;
     try {
       const r = await this.printer.startJob({ name, data, title: active.title, ...extra, guard: (now) => this.notReady(now, this.withSlot(job), spool(tray)), onSent: () => {
-        sent = true; Object.assign(s, { active, tries: 0, fresh: false, needPicture: true });
+        sent = true; Object.assign(s, { active, tries: 0, fresh: false, needPicture: true, plateBounds: job.bounds || null });
         const at = new Date(active.at).toISOString();
         Object.assign(job, { phase: 'printing', startedAt: active.at, why: undefined, tray: { slot: active.slot, type: tray.type, color: tray.color, why: job.pick.why } });
         (job.runs ||= []).push({ slot: active.slot, filament: tray.type, color: colorName(tray.color), slot_why: job.pick.why, started: at });
@@ -618,7 +668,7 @@ export class Pipeline {
     if (s.plates < 1) return 'there are no spare plates left';
     const lost = !status.homed, no = this.notReady(status, null);
     if (no) return no;
-    if (lost && !this.plate.corner) return 'the printer has lost its position, and the camera was never shown the empty corner where it could find it again';
+    if (lost && !this.plate.corner && !cornerClear(this.lastBounds(id))) return 'the printer has lost its position, and the camera was never shown the empty corner where it could find it again';
     s.occupiedAt = null;
     let moved = false, sent = false, why;
     const guard = (now, step) => this.mayMove(now, step);

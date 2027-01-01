@@ -21,7 +21,7 @@ The print folder is Google Drive or a folder on the server. `ARIADNE_STORAGE` in
 - Never loosen the plate check to get a print going. When it calls an empty plate occupied, take more empty pictures in that light, add some as references, and run `plate prove` again.
 - Never raise the levels in `src/watch.js` to stop a warning. When it warns about good prints, save the picture and look at what it saw.
 - Never take the printer's word that a print worked: it also says "finished" when the part came loose. The camera has the last word (`ended` in `src/pipeline.js`), and nothing may skip that look or call a print good without it.
-- Never home the printer with a part on the plate. `FIND` in `src/moves.js` is the one way to find a lost position, and only after the camera has shown its corner empty.
+- Never home the printer with a part on the plate. `FIND` in `src/moves.js` is the one way to find a lost position, and only after the camera has shown its corner empty — or, when the camera is unsure after retries, when the sliced footprint of the part on the plate plus a 15 mm safety margin clearly misses the touch-down corner (`X25 Y175`). If the camera confidently sees something in the corner, or the footprint is unknown or overlaps the corner, stop and hold.
 - Never call the check for failed prints working because it stays quiet on good prints. It works once `watch prove` passes on real strands.
 - Never make a swap wait for the bed to cool. The owner wants plates to go while they are warm, so that the part stays on its plate.
 - Never start anything after a swap before the camera has shown that the old plate is off the front (`gone`) and the new one is clear (`arrived`), and never push an old plate twice.
