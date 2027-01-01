@@ -43,7 +43,56 @@ export function inspectSliced(buf, { filament, nozzle }) {
     ok: !errors.length, errors, minutes: duration(text), layers: num(/total layer number:\s*(\d+)/i, text),
     // OrcaSlicer writes "filament used [g]", BambuStudio "total filament weight [g]".
     grams: num(/^;\s*(?:total )?filament (?:used|weight)[^=:\n]*\[g\]\s*[:=]\s*([\d.]+)/im, text),
+    bounds: printBounds(text),
   };
+}
+
+// XY bounding box of extruded print moves (skipping start-gcode prime lines before the first layer change when present).
+export function printBounds(text) {
+  const hasLayers = /^;\s*(?:LAYER_CHANGE|CHANGE_LAYER)\b/m.test(text);
+  let inPrint = !hasLayers, relative = false, relE = false;
+  let x = 0, y = 0, e = 0, hasX = false, hasY = false;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const raw of text.split('\n')) {
+    if (hasLayers && !inPrint && /^;\s*(?:LAYER_CHANGE|CHANGE_LAYER)\b/.test(raw)) { inPrint = true; continue; }
+    if (raw.startsWith(END) || /^;\s*MACHINE_END_GCODE\b/.test(raw)) break;
+    const line = raw.replace(/;.*/, '').trim();
+    if (!line) continue;
+    if (/^G90\b/.test(line)) { relative = false; continue; }
+    if (/^G91\b/.test(line)) { relative = true; continue; }
+    if (/^M82\b/.test(line)) { relE = false; continue; }
+    if (/^M83\b/.test(line)) { relE = true; continue; }
+    if (/^G92\b/.test(line)) { const em = /E(-?[\d.]+)/.exec(line); if (em) e = +em[1]; continue; }
+    if (!/^G0*[0-3]\s/.test(line)) continue;
+    const xm = /X(-?[\d.]+)/.exec(line), ym = /Y(-?[\d.]+)/.exec(line), em = /E(-?[\d.]+)/.exec(line);
+    const prevX = x, prevY = y;
+    if (xm) { x = relative ? x + +xm[1] : +xm[1]; hasX = true; }
+    if (ym) { y = relative ? y + +ym[1] : +ym[1]; hasY = true; }
+    let extruding = false;
+    if (em) {
+      const ev = +em[1];
+      extruding = relE ? ev > 0 : ev > e;
+      if (!relE) e = ev;
+    }
+    if (inPrint && extruding && hasX && hasY) {
+      for (const [px, py] of [[prevX, prevY], [x, y]]) {
+        if (px < 0 || px > 180 || py < 0 || py > 180) continue;
+        if (px < minX) minX = px; if (px > maxX) maxX = px;
+        if (py < minY) minY = py; if (py > maxY) maxY = py;
+      }
+    }
+  }
+  if (!Number.isFinite(minX)) return null;
+  const r = (v) => Math.round(v * 10) / 10;
+  return { minX: r(minX), maxX: r(maxX), minY: r(minY), maxY: r(maxY) };
+}
+
+export function boundsFrom3mf(buf) {
+  try {
+    const zip = readZip(buf);
+    if (!zip.has(PLATE)) return null;
+    return printBounds(zip.get(PLATE)().toString('utf8'));
+  } catch { return null; }
 }
 
 // The first absolute move that leaves the A1 mini, if any. The vendor's start steps press the nozzle 1 mm below zero to clean it.

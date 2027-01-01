@@ -177,8 +177,8 @@ test('upload that keeps failing stops after three tries', async () => {
   const r = rig(); r.startError = 'before'; let t; for (let i = 0; i < 4; i++) t = await r.tick();
   assert.match(t.state.alert, /three times/);
 });
-test('a print that the printer itself ended stops everything until Resume', async () => {
-  const a = rig(); await a.tick(); a.finish('FAILED'); let t = await a.tick(); assert.match(t.state.alert, /did not finish/);
+test('a print that the printer itself ended stops until Resume when no spare plate can dump it', async () => {
+  const a = rig({ plates: 0 }); await a.tick(); a.finish('FAILED'); let t = await a.tick(); assert.match(t.state.alert, /did not finish/);
   assert.equal(phase(t), 'failed'); await a.tick(); assert.deepEqual(a.kinds(), ['print']);
 });
 test('sliced file changed on disk is refused', async () => {
@@ -204,11 +204,11 @@ test('a printer that changed while the file was sent gets no start command', asy
   }
 });
 test('no print until the picture of the last print is taken, also after a failed one', async () => {
-  const r = rig(); r.noPicture = true; await r.tick(); r.finish('FAILED'); let t = await r.tick(); assert.equal(t.state.needPicture, true);
+  const r = rig({ plates: 0 }); r.noPicture = true; await r.tick(); r.finish('FAILED'); let t = await r.tick(); assert.equal(t.state.needPicture, true);
   writeFileSync(join(r.dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, job_id: 'ZZ-2' })); r.make().resume();
   t = await r.tick(); assert.equal(r.starts.length, 1); assert.match(t.state.alert, /picture of the last print/);
   r.noPicture = false; t = await r.tick(); assert.equal(r.plate.remembered, 1); assert.equal(r.starts.length, 2); assert.equal(t.state.alert, '');
-  const f = rig(); await f.tick(); f.finish('FAILED'); await f.tick(); await f.tick(); assert.equal(f.plate.remembered, 1);
+  const f = rig({ plates: 0 }); await f.tick(); f.finish('FAILED'); await f.tick(); await f.tick(); assert.equal(f.plate.remembered, 1);
 });
 test('an alert goes away with its cause and is said again when it comes back', async () => {
   const r = rig({ verdicts: ['unknown', 'unknown', 'clear'] }), said = async () => (await r.tick()).messages.filter((m) => m.event === 'alert').length;
@@ -310,7 +310,7 @@ test('every job gets a plain answer', async () => {
   assert.match(r.line(JOB.job_id), /printing since .*takes about 30 minutes/); assert.match(r.line('ZZ-2'), /waiting: next in line/);
   assert.match(r.line('ZZ-4'), /gone\.stl is not in Inbox/); assert.match(r.line('bad-'), /REFUSED: job file is not valid JSON/); assert.match(r.line('ZZ-6'), /REFUSED: mesh is not watertight/);
   r.rest(); await r.tick(); r.finish(); await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); assert.match(r.line('ZZ-2'), /printing/);
-  r.finish('FAILED'); await r.tick(); assert.match(r.line('ZZ-2'), /FAILED/); assert.match(r.page(), /Ariadne is: stopped/);
+  r.make().setPlates(0); r.finish('FAILED'); await r.tick(); assert.match(r.line('ZZ-2'), /FAILED/); assert.match(r.page(), /Ariadne is: stopped/);
 });
 test('no plates left is on the status page too', async () => {
   const r = rig({ verdicts: ['occupied'], plates: 0 }); await r.tick(); await r.tick(); await r.tick();
@@ -388,4 +388,54 @@ test('the loop keeps a short gap, and ends itself only far from the end of a pri
   let t = 0, n = 0; const waits = [], run = (left, stop) => { t = n = 0; waits.length = 0; return keepUp(async () => { n++; t += n % 2 ? 90000 : 1000; return { more: n < stop, leftMin: left(t) }; }, { maxMs: 3600000, now: () => t, sleep: async (ms) => { waits.push(ms); t += ms; } }); };
   await run(() => 60, 4); assert.deepEqual(waits, [3000, 11000, 3000]);
   await run(() => 60, 1e4); assert.ok(t > 3600000 && t < 3800000); await run((at) => (at < 7200000 ? 10 : 0), 200); assert.equal(n, 200);
+});
+
+test('a cancelled or failed print auto-ejects its plate when spare plates are loaded', async () => {
+  const r = rig(); r.send('ZZ-2'); await r.tick();
+  r.finish('FAILED'); let t = await r.tick();
+  assert.equal(t.state.hold, null); assert.deepEqual(r.kinds(), ['print', 'swap']);
+  await r.tick(4); t = await r.tick();
+  assert.deepEqual(r.kinds(), ['print', 'swap', 'print']); assert.equal(t.state.plates, 2);
+});
+
+test('lost position with unsure camera auto-recovers via FIND when print footprint clearly misses the corner', async () => {
+  const r = rig(); r.bounds = { minX: 40, maxX: 140, minY: 40, maxY: 130 };
+  r.cornerSeen = 'unknown'; await r.tick();
+  r.finish('FAILED'); r.now.homed = false; r.now.known = 0;
+  const t = await r.tick();
+  assert.equal(t.state.hold, null);
+  assert.equal(r.corners, 3, 'retried corner look before using footprint');
+  assert.equal(r.steps.length, 5); assert.match(r.steps[2], /^G28 Z P0 T300/);
+  assert.deepEqual(r.kinds(), ['print', 'swap']);
+});
+
+test('lost position with unsure camera still holds when print footprint overlaps the FIND corner', async () => {
+  const r = rig(); r.bounds = { minX: 10, maxX: 150, minY: 40, maxY: 165 };
+  r.cornerSeen = 'unknown'; await r.tick();
+  r.finish('FAILED'); r.now.homed = false; r.now.known = 0;
+  const t = await r.tick();
+  assert.ok(t.state.hold); assert.match(t.state.alert, /footprint overlaps the corner/);
+  assert.deepEqual(r.kinds(), ['print']);
+});
+
+test('lost position still holds when camera confidently sees something in the corner, even if footprint misses it', async () => {
+  const r = rig(); r.bounds = { minX: 40, maxX: 140, minY: 40, maxY: 130 };
+  r.cornerSeen = 'occupied'; await r.tick();
+  r.finish('FAILED'); r.now.homed = false; r.now.known = 0;
+  const t = await r.tick();
+  assert.ok(t.state.hold); assert.match(t.state.alert, /does not show the corner empty/);
+  assert.deepEqual(r.kinds(), ['print']);
+});
+
+test('corner check retries when a hand passes across the corner', async () => {
+  const { r, t } = await lost({}, { cornerSeen: ['occupied', 'clear'] });
+  assert.equal(t.state.hold, null); assert.equal(r.corners, 2);
+  assert.deepEqual(r.kinds(), ['swap']);
+});
+
+test('transient unknown plate check right after a swap retries and continues without holding', async () => {
+  const r = rig({ verdicts: ['clear', 'unknown', 'clear'] });
+  await r.tick(); r.rest(); await r.tick(); r.finish();
+  const t = await r.tick();
+  assert.equal(t.state.hold, null); assert.equal(t.state.plates, 2);
 });
