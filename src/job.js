@@ -27,5 +27,7 @@ export function parseJob(text) {
   if (j.infill_pct !== undefined && !(j.infill_pct >= 0 && j.infill_pct <= 100)) errors.push('infill must be 0 to 100');
   for (const [k, v] of [['supports', ['none', 'auto']], ['brim', ['none', 'auto', 'outer']]]) if (j[k] !== undefined && !oneOf(j[k], v)) errors.push(`${k} must be ${v.join(' or ')}`);
   if (j.replaces !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{2,60}$/.test(j.replaces)) errors.push('replaces must be the number of an earlier job');
+  if (j.priority !== undefined && (!Number.isInteger(j.priority) || j.priority < -100 || j.priority > 100)) errors.push('priority must be an integer from -100 to 100');
+  if (j.max_minutes !== undefined && (typeof j.max_minutes !== 'number' || !(j.max_minutes >= 1 && j.max_minutes <= 1440))) errors.push('max_minutes must be 1 to 1440');
   return errors.length ? { ok: false, errors, id: j.job_id } : { ok: true, job: j };
 }

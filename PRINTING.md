@@ -26,8 +26,21 @@ Go back to the owner only when nothing loaded can do the job safely. Say which f
 ## 3. Send it
 
 1. Write the design as `.scad` or `.stl`. Millimetres, flat on the bed, no larger than 180 x 180 x 180. Turn or split the part so that it prints without supports. If that cannot be done, add `"supports": "auto"` to the job file.
-2. Put the design in `Inbox`.
-3. Then put the job file beside it, named `<job_id>.json`. Every print gets a `job_id` that is not in `STATUS.txt` yet, also a repeat.
+2. When approval gating is on (`ARIADNE_REQUIRE_APPROVAL=true`), put the design and `<job_id>.json` in `Pending/` — never in `Inbox`. Ariadne slices it, writes `pending.json`, and lists it under `WAITING FOR JON'S OK` in `STATUS.txt`. When approval gating is off, put them in `Inbox`.
+3. Every print gets a `job_id` that is not in `STATUS.txt` yet, also a repeat. Use `"replaces": "<old_id>"` for redos.
+4. Only after Jon says yes in chat, record his approval with the model-agnostic CLI (you can pass several IDs for a batch approval):
+
+```bash
+ariadne approve PRT-010 --by "Jon via Claude" --quote "yes print it"
+ariadne reject PRT-010 --quote "skip it"
+ariadne bump PRT-010
+ariadne pending
+```
+
+- Approval is bound to the content hash of the job file and its slice. Any edit after approval sends the job back to `pending` for a fresh OK.
+- All approvals are appended to `approvals.log` with Jon's exact words; empty quotes are refused.
+- Optional `"priority": 10` (integer `-100..100`, default `0`) and `"max_minutes": 90` (can only lower `ARIADNE_MAX_JOB_MINUTES`, never raise it).
+- Quiet reporting: tell Jon only when an approved print finishes or fails.
 
 ```json
 {
