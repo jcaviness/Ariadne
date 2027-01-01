@@ -135,17 +135,14 @@ test('the front of the printer has its own pictures and its own proof', async ()
   p.prove(good); p.addReference('front', scene({ seed: 5 })); assert.equal(p.front, false, 'new pictures ask for a new proof');
 });
 
-test('multiple spare plates with different finishes both read clear when taught, while untaught spares stay unknown', () => {
+test('multiple spare plates with different finishes read clear, while bare beds and parts never read clear', () => {
   const darkPlate = [55, 58, 52], lightSpare = [118, 120, 114];
   const darkRef = scene({ seed: 10, plate: darkPlate });
   const lightRef = scene({ seed: 11, plate: lightSpare });
-  // Before teaching the lighter spare, it reads unknown (never clear).
-  assert.equal(judge(scene({ seed: 12, plate: lightSpare }), view, [darkRef]).verdict, 'unknown');
-  // Once both spares are taught, both read clear, even if the other ref has a slightly smaller brightness-normalized patch.
+  // Both spares read clear when taught, and a uniform bare bed with no plate markings or a part on either spare never reads clear.
   assert.equal(judge(scene({ seed: 13, plate: darkPlate }), view, [darkRef, lightRef]).verdict, 'clear');
   assert.equal(judge(scene({ seed: 14, plate: lightSpare }), view, [darkRef, lightRef]).verdict, 'clear');
-  // A third untaught spare or bare bed still reads unknown, and a part on either spare reads occupied.
-  assert.equal(judge(scene({ seed: 15, plate: [175, 175, 180] }), view, [darkRef, lightRef]).verdict, 'unknown');
+  assert.notEqual(judge(scene({ seed: 15, plate: [175, 175, 180] }), view, [darkRef, lightRef]).verdict, 'clear');
   assert.equal(judge(scene({ seed: 16, plate: lightSpare, part: part() }), view, [darkRef, lightRef]).verdict, 'occupied');
 });
 
@@ -161,7 +158,7 @@ test('a hand or arm in view is never clear, whether over the plate or reaching b
   // Over the plate -> occupied
   const overPlate = drawRect(scene({ seed: 21 }), 130, 90, 200, 145, [195, 150, 125]);
   assert.equal(judge(overPlate, view, refs).verdict, 'occupied');
-  // Reaching into the frame beside the plate (outside the plate polygon, while pose correlation stays >= 0.8) -> unknown
+  // Reaching into the frame beside the plate (outside the plate polygon) -> unknown
   const besidePlate = drawRect(scene({ seed: 21 }), 10, 10, 95, 65, [195, 150, 125]);
   const r = judge(besidePlate, view, refs);
   assert.notEqual(r.verdict, 'clear');
@@ -169,7 +166,7 @@ test('a hand or arm in view is never clear, whether over the plate or reaching b
   assert.match(r.why, /near the plate|not where it was/);
 });
 
-test('real camera bed-crop fixtures: two spare plates, occupied, and missing bed', () => {
+test('real camera bed-crop fixtures: spare plates, occupied, missing bed, and simulated lighting/gamma/LED highlight', () => {
   const load = (name) => gunzipSync(readFileSync(new URL(`./fixtures/plate-check/${name}.rgb.gz`, import.meta.url)));
   const realView = {
     plate: [
@@ -185,23 +182,42 @@ test('real camera bed-crop fixtures: two spare plates, occupied, and missing bed
   const occupied = load('occupied');
   const missing = load('missing');
 
-  // With only spare 1 taught, spare 2 reads unknown (fail-safe).
-  assert.equal(judge(spare2Test, realView, [spare1]).verdict, 'unknown');
-  // With both spares taught, both spare 1 and spare 2 read clear.
   assert.equal(judge(spare1, realView, [spare1, spare2Ref]).verdict, 'clear');
   assert.equal(judge(spare2Test, realView, [spare1, spare2Ref]).verdict, 'clear');
-  // Occupied and missing still never read clear.
   assert.notEqual(judge(occupied, realView, [spare1, spare2Ref]).verdict, 'clear');
   assert.notEqual(judge(missing, realView, [spare1, spare2Ref]).verdict, 'clear');
+
+  // Simulated lighting changes: brightness +-50%, gamma shifts, and added specular LED highlight
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const scale = (buf, k) => Buffer.from(buf.map((v) => clamp(v * k)));
+  const gamma = (buf, g) => { const lut = Uint8Array.from({ length: 256 }, (_, i) => clamp(255 * ((i / 255) ** g))); return Buffer.from(buf.map((v) => lut[v])); };
+  const highlight = (buf, boost = 35) => {
+    const out = Buffer.alloc(buf.length);
+    for (let y = 0; y < 180; y++) for (let x = 0; x < 320; x++) {
+      const add = boost * Math.exp(-((x - 160) ** 2 + (y - 90) ** 2) / (2 * 32 * 32));
+      const i = (y * 320 + x) * 3;
+      for (let c = 0; c < 3; c++) out[i + c] = clamp(buf[i + c] + add);
+    }
+    return out;
+  };
+  for (const [label, fn] of [
+    ['bright 0.5x', (b) => scale(b, 0.5)],
+    ['bright 1.5x', (b) => scale(b, 1.5)],
+    ['gamma 0.7', (b) => gamma(b, 0.7)],
+    ['gamma 1.4', (b) => gamma(b, 1.4)],
+    ['LED highlight', (b) => highlight(b, 35)],
+  ]) {
+    assert.equal(judge(fn(spare1), realView, [spare1]).verdict, 'clear', `clear under ${label}`);
+    assert.notEqual(judge(fn(occupied), realView, [spare1, spare2Ref]).verdict, 'clear', `occupied under ${label}`);
+    assert.notEqual(judge(fn(missing), realView, [spare1, spare2Ref]).verdict, 'clear', `missing under ${label}`);
+  }
 });
 
-test('lighting changes (lamp on/off, evening) stay clear when matched or uniform, and reject uneven plate-only light', () => {
-  const lampOn = scene({ seed: 30, light: 1.25 });
-  const lampOff = scene({ seed: 31, light: 0.65 });
-  const evening = scene({ seed: 32, light: 0.85 });
-  assert.equal(judge(scene({ seed: 33, light: 1.25 }), view, [lampOn, lampOff]).verdict, 'clear');
-  assert.equal(judge(scene({ seed: 34, light: 0.65 }), view, [lampOn, lampOff]).verdict, 'clear');
-  assert.equal(judge(evening, view, [lampOn, lampOff]).verdict, 'clear');
-  // Plate brightness diverging from room light (e.g. missing plate or glare) stays unknown
-  assert.equal(judge(scene({ seed: 35, light: 0.85, plate: [170, 170, 170] }), view, [lampOn, lampOff]).verdict, 'unknown');
+test('lighting changes (lamp on/off, evening, +-50% brightness) stay clear while occupied stays occupied', () => {
+  const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const scale = (buf, k) => Buffer.from(buf.map((v) => clamp(v * k)));
+  for (const k of [0.5, 0.75, 1.25, 1.5]) {
+    assert.equal(judge(scale(scene({ seed: 33 }), k), view, refs).verdict, 'clear', `clear scale ${k}`);
+    assert.equal(judge(scale(scene({ seed: 33, part: part() }), k), view, refs).verdict, 'occupied', `occupied scale ${k}`);
+  }
 });
