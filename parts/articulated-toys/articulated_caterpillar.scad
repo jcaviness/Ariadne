@@ -74,9 +74,9 @@ difference() {
     translate([-47, 0, 0]) hinge_pocket(26);
     // Friendly recessed eyes
     for (sy = [-1, 1])
-        translate([-76, sy * 9.5, 13.5]) sphere(d = 6.5);
+        translate([-80, sy * 9.5, 13.5]) sphere(d = 6.5);
     // Recessed smile
-    translate([-77.5, 0, 7.5]) rotate([0, 90, 0])
+    translate([-80, 0, 7.5]) rotate([0, 90, 0])
         difference() {
             cylinder(d = 14, h = 4, center = true);
             cylinder(d = 10, h = 5, center = true);

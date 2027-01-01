@@ -51,6 +51,8 @@ Go back to the owner only when nothing loaded can do the job safely. Say which f
 
 When the owner or a check only needs something printed, print a small toy, never a plain block. The rules above still hold: a wide flat base, no supports.
 
+A toy with joints that prints in one piece also needs `"brim": "none"` in its job, or the rim glues the links together, and a wide flat foot under every link. `parts/articulated-toys` has three to copy.
+
 ### Something that needs several plates
 
 Send one design and one job per plate, each with its own `job_id`, and tie them together with `set`:

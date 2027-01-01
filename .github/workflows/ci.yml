@@ -53,6 +53,7 @@ jobs:
       - name: The toys and printed helpers slice as they are, and the drop rails only once they are measured
         run: |
           deploy/setup.sh trial parts/toy-boat-whale
+          deploy/setup.sh trial parts/articulated-toys
           deploy/setup.sh trial parts/plate-rack
           ! deploy/setup.sh trial parts/drop-rails
           M="$RUNNER_TEMP/rails"; cp -r parts/drop-rails "$M"
