@@ -2,7 +2,7 @@
 // On a curve the narrow end goes at the inside edge; if the wide end drops in loose at the outside edge, that paver needs a cut. Millimetres.
 narrow = 3;      // 1/8 inch
 widest = 4.8;    // 3/16 inch, the most the paver makers' guide allows (1/16 to 3/16)
-blade  = 32;     // how deep it goes between the pavers
+blade  = 29;     // how deep it goes between the pavers
 grip   = 30;     // rests on top of the two pavers
 bar    = 6;
 thick  = 14;

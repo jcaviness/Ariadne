@@ -96,7 +96,7 @@ Two smooth posts on spikes for the corners of garden beds, so that a dragged hos
 
 Twelve spacers to use again and again. One end is 3 mm, the other 4.8 mm, the widest joint the paver makers' guide allows. On a curve, set the narrow end at the inside edge; if the wide end drops in loose at the outside edge, that paver needs a cut. Pull them out before the joint sand goes in.
 
-- Size: 130 x 165 x 14 mm for all, PLA.
+- Size: 130 x 152 x 14 mm for all, PLA.
 
 ## heater-knob: measure first
 

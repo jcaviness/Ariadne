@@ -5,5 +5,5 @@
   "mode": "lan_dev_direct",
   "filament": { "type": "PETG" },
   "layer_height_mm": 0.2,
-  "infill_pct": 30
+  "infill_pct": 20
 }
