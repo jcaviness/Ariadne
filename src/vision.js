@@ -7,7 +7,7 @@ import { certCheck } from './printer.js';
 // Plate check without any outside service. Each frame is compared with pictures of this same plate when it was empty.
 // "clear" needs a close match. Anything the check cannot place is "unknown", and unknown never prints and never swaps.
 export const W = 320, H = 180, PX = W * H * 3;
-export const LIMITS = { pose: 0.8, front: 0.6, light: 1.25, whole: 0.7, diff: 14, clear: 0.0015, occupied: 0.006, minMean: 25, maxMean: 235, minSpread: 8 };
+export const LIMITS = { pose: 0.8, front: 0.6, light: 1.25, whole: 0.7, diff: 14, clear: 0.0015, occupied: 0.006, around: 0.03, minMean: 25, maxMean: 235, minSpread: 8 };
 
 // The part of the picture the check looks at: the plate and a margin round it, in the picture's own shape. A plate that is small in the
 // picture is then read at the camera's full detail. Takes corners as fractions of the whole picture; an existing box is kept.
@@ -172,17 +172,27 @@ export function judge(frame, view, refs, lastPrint = null) {
     return stats(f, x.around).sd < LIMITS.minSpread ? { verdict: 'unknown', why: 'picture has no detail' } : null;
   };
   const posed = at.map((x) => ({ ...x, pose: correlation(f, x.r, x.around), bed: stats(x.r, x.front).sd < LIMITS.minSpread ? 1 : correlation(f, x.r, x.front) }))
-    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => ({ ...x, patch: largestPatch(f, x.r, x.plate) }));
+    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front)
+    .map((x) => {
+      const patch = largestPatch(f, x.r, x.plate);
+      const room = gains(f, x.r, x.around), own = gains(f, x.r, x.plate);
+      const light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
+      const aroundPatch = largestPatch(f, x.r, x.around, room);
+      return { ...x, patch, room, light, aroundPatch };
+    });
   if (!posed.length) return { away: true, ...(poor(at[0]) || { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' }) };
-  const best = posed.reduce((a, b) => (b.patch < a.patch ? b : a)), { patch, plate, around } = best, bad = poor(best);
+  // Prefer a reference that matches both this plate's surface and its light/surroundings (e.g. multiple spare plates or lighting conditions).
+  const clearish = posed.filter((x) => x.light <= LIMITS.light && x.aroundPatch < LIMITS.around && x.patch <= LIMITS.clear);
+  const best = (clearish.length ? clearish : posed).reduce((a, b) => (b.patch < a.patch ? b : a));
+  const { patch, plate, around, room, light, aroundPatch } = best, bad = poor(best);
   if (bad) return bad;
   // The room tells how the light changed. The plate has to have changed with it, or this is not the plate in the empty pictures.
-  const room = gains(f, best.r, around), own = gains(f, best.r, plate), light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
-  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3) };
+  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3), around: +aroundPatch.toFixed(4) };
   if (light > LIMITS.light && apart(f, best.r, plate, room) >= LIMITS.whole) return { verdict: 'unknown', why: 'this does not look like the plate in the empty pictures, so the plate may be missing', ...out };
   if (patch >= LIMITS.occupied) return { verdict: 'occupied', why: 'something is on the plate', ...out };
   if (patch > LIMITS.clear) return { verdict: 'unknown', why: 'there may be something small on the plate', ...out };
   if (light > LIMITS.light) return { verdict: 'unknown', why: 'the light on the plate is not like the light around it', ...out };
+  if (aroundPatch >= LIMITS.around) return { verdict: 'unknown', why: 'something is in view near the plate', ...out };
   if (lastPrint && correlation(f, blur(lastPrint), around) >= LIMITS.pose && largestPatch(f, blur(lastPrint), plate) <= LIMITS.clear) {
     return { verdict: 'unknown', why: 'the plate looks the same as when the last print ended; press Plate cleared if it is empty', ...out };
   }
@@ -200,7 +210,7 @@ export function combine(results) {
 // The bed can come to rest further away than one cut of the picture covers. Each such place has its own cut and its own empty pictures:
 // "plate" is the first, then "plate-2" and so on. The bed stands at the one that fits best.
 export const cameraOf = (view) => view.split('-')[0];
-const atPlace = (results) => { const near = results.filter((r) => !r.away); return near.length ? near.reduce((a, b) => ((b.patch ?? 1) < (a.patch ?? 1) ? b : a)) : results[0]; };
+const atPlace = (results) => { const near = results.filter((r) => !r.away); if (!near.length) return results[0]; const clear = near.filter((r) => r.verdict === 'clear'); return (clear.length ? clear : near).reduce((a, b) => ((b.patch ?? 1) < (a.patch ?? 1) ? b : a)); };
 
 // Raised when the proof asks for more than it did, so an older proof no longer counts.
 const PROOF = 2;

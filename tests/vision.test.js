@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PlateCheck, judge, combine, frameFor } from '../src/vision.js';
@@ -131,4 +133,75 @@ test('the front of the printer has its own pictures and its own proof', async ()
   assert.equal(p.prove([...good, ...samples()]).ok, true); assert.equal(p.front && p.ready, true);
   assert.equal(p.prove([...front(1, 'clear'), ...samples()]).ok, false); assert.equal(p.ready, true, 'a bad front leaves the plate proven'); assert.equal(p.front, false);
   p.prove(good); p.addReference('front', scene({ seed: 5 })); assert.equal(p.front, false, 'new pictures ask for a new proof');
+});
+
+test('multiple spare plates with different finishes both read clear when taught, while untaught spares stay unknown', () => {
+  const darkPlate = [55, 58, 52], lightSpare = [118, 120, 114];
+  const darkRef = scene({ seed: 10, plate: darkPlate });
+  const lightRef = scene({ seed: 11, plate: lightSpare });
+  // Before teaching the lighter spare, it reads unknown (never clear).
+  assert.equal(judge(scene({ seed: 12, plate: lightSpare }), view, [darkRef]).verdict, 'unknown');
+  // Once both spares are taught, both read clear, even if the other ref has a slightly smaller brightness-normalized patch.
+  assert.equal(judge(scene({ seed: 13, plate: darkPlate }), view, [darkRef, lightRef]).verdict, 'clear');
+  assert.equal(judge(scene({ seed: 14, plate: lightSpare }), view, [darkRef, lightRef]).verdict, 'clear');
+  // A third untaught spare or bare bed still reads unknown, and a part on either spare reads occupied.
+  assert.equal(judge(scene({ seed: 15, plate: [175, 175, 180] }), view, [darkRef, lightRef]).verdict, 'unknown');
+  assert.equal(judge(scene({ seed: 16, plate: lightSpare, part: part() }), view, [darkRef, lightRef]).verdict, 'occupied');
+});
+
+test('a hand or arm in view is never clear, whether over the plate or reaching beside it', () => {
+  const drawRect = (buf, x0, y0, x1, y1, rgb) => {
+    const out = Buffer.from(buf);
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const i = (y * 320 + x) * 3;
+      out[i] = rgb[0]; out[i + 1] = rgb[1]; out[i + 2] = rgb[2];
+    }
+    return out;
+  };
+  // Over the plate -> occupied
+  const overPlate = drawRect(scene({ seed: 21 }), 130, 90, 200, 145, [195, 150, 125]);
+  assert.equal(judge(overPlate, view, refs).verdict, 'occupied');
+  // Reaching into the frame beside the plate (outside the plate polygon, while pose correlation stays >= 0.8) -> unknown
+  const besidePlate = drawRect(scene({ seed: 21 }), 10, 10, 95, 65, [195, 150, 125]);
+  const r = judge(besidePlate, view, refs);
+  assert.notEqual(r.verdict, 'clear');
+  assert.equal(r.verdict, 'unknown');
+  assert.match(r.why, /near the plate|not where it was/);
+});
+
+test('real camera bed-crop fixtures: two spare plates, occupied, and missing bed', () => {
+  const load = (name) => gunzipSync(readFileSync(new URL(`./fixtures/plate-check/${name}.rgb.gz`, import.meta.url)));
+  const realView = {
+    plate: [
+      [0.24981301421091984, 0.3818249813014211],
+      [0.5766641735228122, 0.2789827973074044],
+      [0.7498130142109197, 0.5732984293193715],
+      [0.3851907255048615, 0.7206432311144354],
+    ],
+  };
+  const spare1 = load('spare1-clear');
+  const spare2Ref = load('spare2-clear-ref');
+  const spare2Test = load('spare2-clear-test');
+  const occupied = load('occupied');
+  const missing = load('missing');
+
+  // With only spare 1 taught, spare 2 reads unknown (fail-safe).
+  assert.equal(judge(spare2Test, realView, [spare1]).verdict, 'unknown');
+  // With both spares taught, both spare 1 and spare 2 read clear.
+  assert.equal(judge(spare1, realView, [spare1, spare2Ref]).verdict, 'clear');
+  assert.equal(judge(spare2Test, realView, [spare1, spare2Ref]).verdict, 'clear');
+  // Occupied and missing still never read clear.
+  assert.notEqual(judge(occupied, realView, [spare1, spare2Ref]).verdict, 'clear');
+  assert.notEqual(judge(missing, realView, [spare1, spare2Ref]).verdict, 'clear');
+});
+
+test('lighting changes (lamp on/off, evening) stay clear when matched or uniform, and reject uneven plate-only light', () => {
+  const lampOn = scene({ seed: 30, light: 1.25 });
+  const lampOff = scene({ seed: 31, light: 0.65 });
+  const evening = scene({ seed: 32, light: 0.85 });
+  assert.equal(judge(scene({ seed: 33, light: 1.25 }), view, [lampOn, lampOff]).verdict, 'clear');
+  assert.equal(judge(scene({ seed: 34, light: 0.65 }), view, [lampOn, lampOff]).verdict, 'clear');
+  assert.equal(judge(evening, view, [lampOn, lampOff]).verdict, 'clear');
+  // Plate brightness diverging from room light (e.g. missing plate or glare) stays unknown
+  assert.equal(judge(scene({ seed: 35, light: 0.85, plate: [170, 170, 170] }), view, [lampOn, lampOff]).verdict, 'unknown');
 });
