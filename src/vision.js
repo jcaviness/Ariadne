@@ -7,7 +7,7 @@ import { certCheck } from './printer.js';
 // Plate check without any outside service. Each frame is compared with pictures of this same plate when it was empty.
 // "clear" needs a close match. Anything the check cannot place is "unknown", and unknown never prints and never swaps.
 export const W = 320, H = 180, PX = W * H * 3;
-export const LIMITS = { pose: 0.8, front: 0.6, light: 1.25, whole: 0.7, diff: 14, clear: 0.0015, occupied: 0.006, around: 0.03, minMean: 25, maxMean: 235, minSpread: 8 };
+export const LIMITS = { pose: 0.8, front: 0.6, light: 1.25, far: 3, edge: 0.7, marks: 0.6, whole: 0.7, diff: [7, 14], step: 0.72, sharpMin: 9.5, print: 7, faint: [4, 12], spread: 7, near: 1.2, tint: 1.6, clear: 0.0015, small: 0.003, occupied: 0.006, soft: 0.02, around: 0.025, aroundDiff: 0.25, minMean: 25, maxMean: 235, minSpread: 8 };
 
 // The part of the picture the check looks at: the plate and a margin round it, in the picture's own shape. A plate that is small in the
 // picture is then read at the camera's full detail. Takes corners as fractions of the whole picture; an existing box is kept.
@@ -87,8 +87,9 @@ function regions(corners) {
     }
     return c;
   };
-  const plate = [], around = [], front = [];
+  const plate = [], around = [], front = [], edge = [];
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+    if (inside(x + 0.5, y - 8.5) && !inside(x + 0.5, y + 6.5)) edge.push(y * W + x);
     if (inside(x + 0.5, y + 0.5)) plate.push(y * W + x);
     else if (!inside(x + 4.5, y + 0.5) && !inside(x - 3.5, y + 0.5) && !inside(x + 0.5, y + 4.5) && !inside(x + 0.5, y - 3.5)) {
       around.push(y * W + x);
@@ -97,7 +98,7 @@ function regions(corners) {
     }
   }
   if (plate.length < 600) throw new Error('the plate area is too small in this camera view');
-  const r = { plate, around, front };
+  const r = { plate, around, front, edge };
   cache.set(corners, r);
   return r;
 }
@@ -137,7 +138,126 @@ const gains = (a, b, px) => [0, 1, 2].map((c) => {
   for (let i = 0; i < px.length; i += 3) r.push((a[px[i] * 3 + c] + 4) / (b[px[i] * 3 + c] + 4));
   return Math.min(2.5, Math.max(0.4, median(r)));
 });
-const apart = (a, b, px, gain) => { let n = 0; for (const p of px) for (let c = 0; c < 3; c++) if (Math.abs((a[p * 3 + c] + 4) - (b[p * 3 + c] + 4) * gain[c]) > LIMITS.diff / 2) { n++; break; } return n / px.length; };
+const apart = (a, b, px, gain) => { let n = 0; for (const p of px) for (let c = 0; c < 3; c++) if (Math.abs((a[p * 3 + c] + 4) - (b[p * 3 + c] + 4) * gain[c]) > LIMITS.print) { n++; break; } return n / px.length; };
+
+// How the light on the plate changed from picture b to picture a, as one smooth slope per color over the whole plate: a darker, lighter
+// or tinted plate and light from one side all fit it. A part has edges, so it does not, and counts for less the further off it is.
+const TERMS = 10;
+function slope(a, b, px) {
+  const xs = px.map((p) => p % W), ys = px.map((p) => (p / W) | 0), mid = (v) => { let lo = Infinity, hi = -Infinity; for (const x of v) { lo = Math.min(lo, x); hi = Math.max(hi, x); } return [(lo + hi) / 2, Math.max(1, (hi - lo) / 2)]; };
+  const [mx, hx] = mid(xs), [my, hy] = mid(ys), terms = (i) => { const x = (xs[i] - mx) / hx, y = (ys[i] - my) / hy; return [1, x, y, x * x, x * y, y * y, x * x * x, x * x * y, x * y * y, y * y * y]; };
+  const some = []; for (let i = 0; i < px.length; i += 5) some.push(i);
+  const T = some.map(terms), out = new Float32Array(px.length * 3);
+  for (let c = 0; c < 3; c++) {
+    const want = some.map((i) => Math.log((a[px[i] * 3 + c] + 4) / (b[px[i] * 3 + c] + 4)));
+    let k = [median(want), ...Array(TERMS - 1).fill(0)];
+    for (let round = 0; round < 8; round++) {
+      const off = want.map((w, i) => w - T[i].reduce((s, t, j) => s + t * k[j], 0)), reach = Math.max(0.05, 4 * 1.48 * median(off.map(Math.abs)));
+      const m = Array.from({ length: TERMS }, () => new Float64Array(TERMS + 1));
+      for (let i = 0; i < T.length; i++) {
+        const r = off[i] / reach; if (Math.abs(r) >= 1) continue;
+        const q = (1 - r * r) ** 2;
+        for (let u = 0; u < TERMS; u++) { for (let v = 0; v < TERMS; v++) m[u][v] += q * T[i][u] * T[i][v]; m[u][TERMS] += q * T[i][u] * want[i]; }
+      }
+      const next = solve(m); if (!next) break;
+      k = next;
+    }
+    for (let i = 0; i < px.length; i++) out[i * 3 + c] = Math.exp(terms(i).reduce((s, t, j) => s + t * k[j], 0));
+  }
+  return out;
+}
+function solve(m) {
+  for (let i = 0; i < TERMS; i++) {
+    let p = i; for (let j = i + 1; j < TERMS; j++) if (Math.abs(m[j][i]) > Math.abs(m[p][i])) p = j;
+    if (Math.abs(m[p][i]) < 1e-9) return null;
+    [m[i], m[p]] = [m[p], m[i]];
+    for (let j = 0; j < TERMS; j++) if (j !== i) { const f = m[j][i] / m[i][i]; for (let k = i; k <= TERMS; k++) m[j][k] -= f * m[i][k]; }
+  }
+  return m.map((r, i) => r[TERMS] / r[i]);
+}
+
+// The shapes in a picture without its light: each spot against its own surroundings, counting only the given area. The plate's handle and
+// print show in it, and a bare bed has neither, whatever its color.
+function shapes(img, px) {
+  const val = new Float32Array(W * H), on = new Uint8Array(W * H), out = new Float32Array(W * H);
+  for (const p of px) { on[p] = 1; val[p] = grey(img, p); }
+  const s = sums(val, on);
+  for (const p of px) out[p] = (s.mean(p, 1) + 6) / (s.mean(p, 7) + 6);
+  return out;
+}
+function aroundChange(frame, ref, px) {
+  const sa = shapes(frame, px), sb = shapes(ref, px), hit = new Uint8Array(W * H);
+  for (const p of px) if (Math.abs(sa[p] - sb[p]) > LIMITS.aroundDiff) hit[p] = 1;
+  return largest(hit, px);
+}
+function alike(a, b, px) {
+  let ma = 0, mb = 0, s = 0, u = 0, v = 0;
+  for (const p of px) { ma += a[p]; mb += b[p]; } ma /= px.length; mb /= px.length;
+  for (const p of px) { const x = a[p] - ma, y = b[p] - mb; s += x * y; u += x * x; v += y * y; }
+  return s / Math.sqrt(u * v + 1e-9);
+}
+
+// Sums over a picture-sized map, so the average of any square is four lookups. Only the marked spots count.
+function sums(val, on) {
+  const s = new Float64Array((W + 1) * (H + 1)), n = new Float64Array((W + 1) * (H + 1)), w = W + 1;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const p = y * W + x, q = (y + 1) * w + x + 1; s[q] = s[q - 1] + s[q - w] - s[q - w - 1] + (on[p] ? val[p] : 0); n[q] = n[q - 1] + n[q - w] - n[q - w - 1] + (on[p] ? 1 : 0); }
+  const at = (m, p, r) => { const x = p % W, y = (p / W) | 0, l = Math.max(0, x - r), u = Math.max(0, y - r) * w, e = Math.min(W, x + r + 1), d = Math.min(H, y + r + 1) * w; return m[d + e] - m[u + e] - m[d + l] + m[u + l]; };
+  return { count: (p, r) => at(n, p, r), mean: (p, r) => at(s, p, r) / Math.max(1, at(n, p, r)) };
+}
+
+const PRINT = [0.4, 1.6], AROUND = [0, 1, -1, W, -W, W + 1, W - 1, -W + 1, -W - 1], STEPS = [2, 2 * W, 2 * W + 2, 2 * W - 2];
+
+// Largest patch of the plate that the slope does not explain: strong ones at full detail, and faint ones by their edges, once the grain
+// is averaged out. A shadow has no edge. The plate's own print shines more or less than the plate around it as the light moves, so there
+// the picture may sit anywhere between a weaker and a stronger print, but not without one.
+function oddPatch(a, b, px, room = [1, 1, 1]) {
+  const gain = slope(a, b, px), on = new Uint8Array(W * H), strong = new Uint8Array(W * H), faint = new Uint8Array(W * H), off = [0, 1, 2].map(() => new Float32Array(W * H));
+  for (const p of px) on[p] = 1;
+  // At the plate's rim and on its print the smallest shift of the camera shows, so only strong patches count there.
+  const rough = new Uint8Array(W * H); for (const p of px) if (STEPS.some((o) => !on[p + o] || !on[p - o])) rough[p] = 1;
+  for (let c = 0; c < 3; c++) {
+    // What the taught plate has printed on it here, as far as it stands out from the bare plate around it.
+    const plain = new Float32Array(W * H), bare = new Uint8Array(W * H), print = new Float32Array(W * H); for (const p of px) plain[p] = b[p * 3 + c];
+    const near = sums(plain, on); for (const p of px) bare[p] = plain[p] < near.mean(p, 9) + LIMITS.print ? 1 : 0;
+    const own = sums(plain, bare); for (const p of px) print[p] = plain[p] - own.mean(p, 9);
+    for (let i = 0; i < px.length; i++) {
+      const p = px[i], g = Math.max(0.25, gain[i * 3 + c]), norm = Math.max(1, room[c]), seen = a[p * 3 + c] + 4, want = (plain[p] + 4) * g;
+      let low = Infinity, high = -Infinity; // the plate may have come to rest a spot to the side
+      for (const o of AROUND) if (on[p + o]) { low = Math.min(low, print[p + o]); high = Math.max(high, print[p + o]); }
+      if (high > LIMITS.print) rough[p] = 1;
+      if (high > LIMITS.print) { const base = want - print[p] * g, l = base + Math.min(low, low * PRINT[0]) * Math.min(1, g), h = base + high * PRINT[1] * Math.max(1, g); off[c][p] = (seen < l ? seen - l : seen > h ? seen - h : 0) / norm; } else off[c][p] = (seen - want) / norm;
+    }
+  }
+  // How faint a patch may be follows from how well the rest of this plate fits: one like the taught one shows more than one never seen.
+  const typical = (m) => 1.48 * median(px.map((p) => Math.abs(m[p]))), fit = (m, k, [low, high]) => Math.min(high, Math.max(low, k * typical(m)));
+  const miss = Math.max(...off.map(typical));
+  const most = Math.max(...off.map((m) => fit(m, LIMITS.spread, LIMITS.diff)));
+  for (const p of px) if (off.some((m) => Math.abs(m[p]) > (rough[p] ? LIMITS.diff[1] : most))) strong[p] = 1;
+  // The camera blurs color into blocks, so a change in color alone has to be larger than one in brightness.
+  off.push(off[0].map((v, p) => (v + off[1][p] + off[2][p]) / 3));
+  const wide = off.map((m, c) => {
+    const s = sums(m, on), w = new Float32Array(W * H); for (const p of px) w[p] = s.count(p, 2) >= 15 ? s.mean(p, 2) : 0;
+    const most = (c < 3 ? LIMITS.tint : 1) * fit(w, LIMITS.spread, LIMITS.faint);
+    for (const p of px) if (Math.abs(w[p]) > most) faint[p] = 1;
+    return { w, most };
+  });
+  // A part has a sharp border on the plate. A shadow or a specular highlight fades in smoothly, and is counted apart as soft.
+  const sharpThr = Math.max(LIMITS.sharpMin, LIMITS.step * most);
+  const peakOf = (spots, arr) => { let hi = 0; for (const p of spots) hi = Math.max(hi, Math.abs(arr[p])); return hi; };
+  const sharp = (p, minStep) => STEPS.some((o) => on[p + o] && on[p - o] && off.some((m, c) => Math.abs(m[p + o] - m[p - o]) > minStep * (c < 3 ? LIMITS.tint : 1)));
+  const edged = (p, minStep) => STEPS.some((o) => on[p + 2 * o] && on[p - 2 * o] && wide.some(({ w, most }) => Math.abs(w[p + 2 * o] - w[p - 2 * o]) > Math.max(minStep, most)));
+  const fades = (map, hard, arr, base) => (spots) => {
+    const minStep = Math.max(base, 0.28 * peakOf(spots, arr));
+    let rim = 0, n = 0;
+    for (const p of spots) if (!rough[p] && AROUND.some((o) => !map[p + o] && !rough[p + o])) { rim++; if (hard(p, minStep)) n++; }
+    if (!rim) for (const p of spots) if (AROUND.some((o) => !map[p + o])) { rim++; if (hard(p, minStep)) n++; }
+    return n < rim * 0.25;
+  };
+  const soft = fades(strong, sharp, off[3], sharpThr), dim = fades(faint, edged, wide[3].w, LIMITS.sharpMin);
+  // A dark shadow can hide a dark part; a smooth bright specular reflection (e.g. from the chamber LED) does not unless it saturates the sensor.
+  const darkOrClip = (spots) => { let dark = 0, clip = 0; for (const p of spots) { if (off[3][p] < 0) dark++; if (grey(a, p) > 245) clip++; } return dark > spots.length * 0.3 || clip > spots.length * 0.3; };
+  return { miss, patch: largest(strong, px, (s) => !soft(s)), soft: largest(strong, px, (s) => soft(s) && darkOrClip(s)), faint: largest(faint, px, (s) => !dim(s)) };
+}
 
 // Share of the plate covered by the largest single patch that differs, after evening out overall brightness.
 function largestPatch(a, b, px, gain = gains(a, b, px)) {
@@ -145,56 +265,64 @@ function largestPatch(a, b, px, gain = gains(a, b, px)) {
   for (const p of px) {
     let d = 0;
     for (let c = 0; c < 3; c++) d = Math.max(d, Math.abs((a[p * 3 + c] + 4) - (b[p * 3 + c] + 4) * gain[c]));
-    if (d > LIMITS.diff) hit[p] = 1;
+    if (d > LIMITS.diff[1]) hit[p] = 1;
   }
+  return largest(hit, px);
+}
+function largest(map, px, counts = () => true) {
+  const hit = Uint8Array.from(map);
   let best = 0;
   for (const p of px) {
     if (hit[p] !== 1) continue;
-    const stack = [p]; hit[p] = 2;
-    let n = 0;
-    while (stack.length) {
-      const q = stack.pop(); n++;
-      for (const o of [1, -1, W, -W, W + 1, W - 1, -W + 1, -W - 1]) if (hit[q + o] === 1) { hit[q + o] = 2; stack.push(q + o); }
-    }
-    best = Math.max(best, n);
+    const spots = [p]; hit[p] = 2;
+    for (let i = 0; i < spots.length; i++) for (const o of AROUND) if (hit[spots[i] + o] === 1) { hit[spots[i] + o] = 2; spots.push(spots[i] + o); }
+    if (spots.length > best && counts(spots)) best = spots.length;
   }
   return best / px.length;
 }
 
 // One frame, one camera. lastPrint is the picture taken when the last print finished: if the plate still looks like that, it is not clear.
 // The bed slides, so each reference picture may carry its own corners (view.plates); view.plate is the default.
-export function judge(frame, view, refs, lastPrint = null) {
-  const f = blur(frame), at = refs.map((r, i) => ({ r: blur(r), ...regions(view.plates?.[i] || view.plate) }));
+// spot: no view of the plate, so there is no handle or print to go by and the light has to match.
+export function judge(frame, view, refs, lastPrint = null, { spot = false } = {}) {
+  const f = blur(frame), at = refs.map((r, i) => ({ raw: r, r: blur(r), ...regions(view.plates?.[i] || view.plate) }));
   // Asked at the place that fits best, or at the first one when none fits.
   const poor = (x) => {
     const seen = stats(f, x.plate);
     if (seen.mean < LIMITS.minMean || seen.mean > LIMITS.maxMean) return { verdict: 'unknown', why: 'picture is too dark or too bright' };
     return stats(f, x.around).sd < LIMITS.minSpread ? { verdict: 'unknown', why: 'picture has no detail' } : null;
   };
+  const same = (x, px) => alike(shapes(frame, px), shapes(x.raw, px), px);
   const posed = at.map((x) => ({ ...x, pose: correlation(f, x.r, x.around), bed: stats(x.r, x.front).sd < LIMITS.minSpread ? 1 : correlation(f, x.r, x.front) }))
-    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front)
-    .map((x) => {
-      const patch = largestPatch(f, x.r, x.plate);
-      const room = gains(f, x.r, x.around), own = gains(f, x.r, x.plate);
-      const light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
-      const aroundPatch = largestPatch(f, x.r, x.around, room);
-      return { ...x, patch, room, light, aroundPatch };
-    });
+    .filter((x) => x.pose >= LIMITS.pose && x.bed >= LIMITS.front).map((x) => ({ ...x, ...(spot ? { rim: 1, patch: largestPatch(f, x.r, x.plate), faint: 0, soft: 0 } : { rim: same(x, x.edge), ...oddPatch(f, x.r, x.plate, gains(f, x.r, x.around)) }) }));
   if (!posed.length) return { away: true, ...(poor(at[0]) || { verdict: 'unknown', why: 'camera or bed is not where it was when the check was set up' }) };
-  // Prefer a reference that matches both this plate's surface and its light/surroundings (e.g. multiple spare plates or lighting conditions).
-  const clearish = posed.filter((x) => x.light <= LIMITS.light && x.aroundPatch < LIMITS.around && x.patch <= LIMITS.clear);
-  const best = (clearish.length ? clearish : posed).reduce((a, b) => (b.patch < a.patch ? b : a));
-  const { patch, plate, around, room, light, aroundPatch } = best, bad = poor(best);
+  // Only the empty pictures that fit the whole plate about as well as the best one count, never one that merely shows the least.
+  const fit = posed.filter((x) => x.rim >= LIMITS.edge), all = fit.length ? fit : posed, near = Math.min(...all.map((x) => x.miss ?? 0)) * LIMITS.near;
+  const worst = (x) => Math.max(x.patch, x.faint, x.soft), best = all.filter((x) => !(x.miss > near)).reduce((a, b) => (worst(b) < worst(a) ? b : a)), { patch, faint, soft, plate, around, rim } = best, bad = poor(best);
   if (bad) return bad;
-  // The room tells how the light changed. The plate has to have changed with it, or this is not the plate in the empty pictures.
-  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3), around: +aroundPatch.toFixed(4) };
-  if (light > LIMITS.light && apart(f, best.r, plate, room) >= LIMITS.whole) return { verdict: 'unknown', why: 'this does not look like the plate in the empty pictures, so the plate may be missing', ...out };
+  // The room tells how the light changed, and light how much more or less than that the plate did.
+  const room = gains(f, best.r, around), own = gains(f, best.r, plate), light = Math.max(...own.map((g, c) => Math.max(g / room[c], room[c] / g)));
+  const out = { patch: +patch.toFixed(4), pose: +best.pose.toFixed(3), light: +light.toFixed(3) };
+  if (spot && light > LIMITS.light && apart(f, best.r, plate, room) >= LIMITS.whole) return { verdict: 'unknown', why: 'this does not look like the empty pictures', ...out };
+  let marks = 1;
+  if (!spot) {
+    // A plate is known by its shapes: its front edge with the handle, and its print. Its brightness and color say little, as plates differ.
+    marks = same(best, plate);
+    Object.assign(out, { faint: +faint.toFixed(4), soft: +soft.toFixed(4), edge: +rim.toFixed(3), marks: +marks.toFixed(3) });
+    if (rim < LIMITS.edge) return { verdict: 'unknown', why: 'the front edge of the plate does not show, so the plate may be missing', ...out };
+  }
   if (patch >= LIMITS.occupied) return { verdict: 'occupied', why: 'something is on the plate', ...out };
-  if (patch > LIMITS.clear) return { verdict: 'unknown', why: 'there may be something small on the plate', ...out };
-  if (light > LIMITS.light) return { verdict: 'unknown', why: 'the light on the plate is not like the light around it', ...out };
-  if (aroundPatch >= LIMITS.around) return { verdict: 'unknown', why: 'something is in view near the plate', ...out };
-  if (lastPrint && correlation(f, blur(lastPrint), around) >= LIMITS.pose && largestPatch(f, blur(lastPrint), plate) <= LIMITS.clear) {
-    return { verdict: 'unknown', why: 'the plate looks the same as when the last print ended; press Plate cleared if it is empty', ...out };
+  if (patch > LIMITS.clear || faint > LIMITS.small) return { verdict: 'unknown', why: 'there may be something small on the plate', ...out };
+  if (soft > LIMITS.soft) return { verdict: 'unknown', why: 'there is a shadow on the plate that could hide something', ...out };
+  if (light > (marks >= LIMITS.marks ? LIMITS.far : LIMITS.light)) return { verdict: 'unknown', why: 'the light on the plate is not like the light around it', ...out };
+  if (!spot) {
+    const aroundChanged = aroundChange(frame, best.raw, around);
+    out.around = +aroundChanged.toFixed(4);
+    if (aroundChanged >= LIMITS.around) return { verdict: 'unknown', why: 'something is in view near the plate', ...out };
+  }
+  if (lastPrint && correlation(f, blur(lastPrint), around) >= LIMITS.pose) {
+    const last = spot ? { patch: largestPatch(f, blur(lastPrint), plate), faint: 0 } : oddPatch(f, blur(lastPrint), plate, gains(f, blur(lastPrint), around));
+    if (last.patch <= LIMITS.clear && last.faint <= LIMITS.small) return { verdict: 'unknown', why: 'the plate looks the same as when the last print ended; press Plate cleared if it is empty', ...out };
   }
   return { verdict: 'clear', why: 'plate matches its empty pictures', ...out };
 }
@@ -267,7 +395,7 @@ export class PlateCheck {
   judge(viewName, img, lastPrint) {
     const v = this.setup.views[viewName];
     if (!v?.refs.length) throw new Error(`no empty-plate pictures for the ${viewName} camera yet; run "plate reference" first`);
-    return judge(img, v, v.refs.map((r) => this.image(r)), lastPrint);
+    return judge(img, v, v.refs.map((r) => this.image(r)), lastPrint, { spot: SPOTS.includes(viewName) });
   }
 
   // Proof on labelled pictures that were not used as references. One wrong "clear" fails it. A camera with several places needs its picture
