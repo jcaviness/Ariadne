@@ -74,11 +74,27 @@ export function printBounds(text) {
       extruding = relE ? ev > 0 : ev > e;
       if (!relE) e = ev;
     }
+    const isArc = /^G0*[23]\s/.test(line);
     if (inPrint && extruding && hasX && hasY) {
-      for (const [px, py] of [[prevX, prevY], [x, y]]) {
-        if (px < 0 || px > 180 || py < 0 || py > 180) continue;
-        if (px < minX) minX = px; if (px > maxX) maxX = px;
-        if (py < minY) minY = py; if (py > maxY) maxY = py;
+      const pts = [[prevX, prevY], [x, y]];
+      if (isArc) {
+        // Conservatively include the full circle box for G2/G3 arcs so bowed midpoints can never hide near the FIND corner.
+        const im = /I(-?[\d.]+)/.exec(line), jm = /J(-?[\d.]+)/.exec(line), rm = /R(-?[\d.]+)/.exec(line);
+        if (im || jm) {
+          const cx = prevX + (im ? +im[1] : 0), cy = prevY + (jm ? +jm[1] : 0);
+          const rad = Math.hypot(prevX - cx, prevY - cy);
+          pts.push([cx - rad, cy - rad], [cx + rad, cy + rad]);
+        } else if (rm) {
+          const rad = Math.abs(+rm[1]);
+          pts.push([prevX - rad, prevY - rad], [prevX + rad, prevY + rad], [x - rad, y - rad], [x + rad, y + rad]);
+        } else {
+          return null;
+        }
+      }
+      for (const [px, py] of pts) {
+        const cx = Math.min(180, Math.max(0, px)), cy = Math.min(180, Math.max(0, py));
+        if (cx < minX) minX = cx; if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy; if (cy > maxY) maxY = cy;
       }
     }
   }

@@ -323,4 +323,17 @@ test('printBounds extracts extruded XY footprint after layer change and cornerCl
   assert.equal(cornerClear({ minX: 10, maxX: 100, minY: 100, maxY: FIND_POINT.y - FIND_MARGIN }), false, 'within margin is unsafe');
   assert.equal(cornerClear({ minX: 10, maxX: 100, minY: 100, maxY: FIND_POINT.y - FIND_MARGIN - 1 }), true, 'outside margin is clear');
   assert.equal(cornerClear(null), false, 'unknown bounds are never clear');
+
+  // G2/G3 arcs expand bounds conservatively using I/J radius so bowed midpoints cannot escape detection.
+  const arcGcode = [
+    '; LAYER_CHANGE',
+    'G90', 'M83', 'G0 X50 Y130',
+    'G2 X90 Y130 I20 J0 E2',
+    '; EXECUTABLE_BLOCK_END',
+  ].join('\n');
+  const ab = printBounds(arcGcode);
+  assert.deepEqual(ab, { minX: 50, maxX: 90, minY: 110, maxY: 150 });
+  assert.equal(cornerClear(ab), true);
+  // Arc with missing I/J/R fails closed.
+  assert.equal(printBounds('; LAYER_CHANGE\nG90\nM83\nG0 X50 Y130\nG2 X90 Y130 E2\n; EXECUTABLE_BLOCK_END\n'), null);
 });
