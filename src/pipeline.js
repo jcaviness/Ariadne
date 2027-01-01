@@ -38,6 +38,10 @@ const PAUSED = 'Ariadne paused this print because the camera sees what looks lik
 const NEVER = 'the printer took the print but was never seen running it. Switching the printer off and on has cleared this before';
 // A print's own plate swap takes about two minutes.
 const SWAP_LATE = 10 * 60000;
+// Wait up to this long (rechecking every watcher pass) when a post-swap check is occluded by a person, hand, or motion.
+const SWAP_WAIT_MS = 30 * 60000;
+const OCCLUDED_RE = /camera or bed is not where it was|something is in view near the plate|pictures did not agree|too dark or too bright|light changed too much|no picture from the camera/i;
+const isOccluded = (r) => r?.verdict === 'unknown' && (!!r.away || OCCLUDED_RE.test(r.why || ''));
 const unseen = (a) => `the plate of ${a.jobId} was dumped before the camera could look at it. See in the basket how it came out`;
 const RUNNING = ['PREPARE', 'SLICING', 'RUNNING', 'PAUSE'];
 
@@ -366,8 +370,19 @@ export class Pipeline {
       return;
     }
     if (!(await this.light())) { this.alert('The plate was swapped, but the printer light could not be confirmed on, so the camera cannot check the new one.'); if (a.unseen) this.alert(unseen(a)); return; }
+    const waitOrHold = (msg, occluded) => {
+      if (occluded) {
+        a.waitSince ||= this.now();
+        if (this.now() - a.waitSince < SWAP_WAIT_MS) {
+          this.save();
+          this.alert(`Waiting to verify the plate swap (view may be blocked): ${msg}. Will recheck automatically.`);
+          return;
+        }
+      }
+      this.hold(msg);
+    };
     const front = await this.gone(a);
-    if (front) { this.hold(`${front}. Nothing else starts until it is gone`); return; }
+    if (front) { waitOrHold(`${front.why}. Nothing else starts until it is gone`, front.occluded); return; }
     let plate;
     for (let i = 0; i < LOOK_TRIES; i++) {
       if (i) await this.pause(this.retryMs());
@@ -375,7 +390,11 @@ export class Pipeline {
       this.say('swap_check', { attempt: i + 1, verdict: plate.verdict, why: plate.why });
       if (plate.verdict === 'clear') break;
     }
-    if (plate.verdict !== 'clear') { this.hold(`${a.ran ? 'the new plate did not pass the check' : 'the plate swap did not run, or the new plate did not pass the check'} (${plate.why}).${plate.verdict === 'occupied' ? ' The old plate may still be on the bed.' : ''} Check the number of spare plates too`); return; }
+    if (plate.verdict !== 'clear') {
+      waitOrHold(`${a.ran ? 'the new plate did not pass the check' : 'the plate swap did not run, or the new plate did not pass the check'} (${plate.why}).${plate.verdict === 'occupied' ? ' The old plate may still be on the bed.' : ''} Check the number of spare plates too`, isOccluded(plate));
+      return;
+    }
+    delete a.waitSince;
     // Strictly gated auto-teach: swap completed with no fault, printer reports no error, old plate is gone, new plate arrived clear.
     if (!s.hold && (!status || (status.idle && !status.error && !status.seriousHms)) && this.plate.teachClear) {
       const taught = await this.plate.teachClear();
@@ -404,10 +423,12 @@ export class Pipeline {
       this.say('pushed', { why });
       // Some of the moves may have run, so look again either way.
       seen = await look();
-      if (why) return `the old plate was stuck on the front of the printer, and it could not be pushed off: ${why}. ${{ clear: 'The camera now sees the front empty', occupied: 'The plate is still there' }[seen.verdict] || 'The camera cannot tell whether it is still there'}`;
+      if (why) return { why: `the old plate was stuck on the front of the printer, and it could not be pushed off: ${why}. ${{ clear: 'The camera now sees the front empty', occupied: 'The plate is still there' }[seen.verdict] || 'The camera cannot tell whether it is still there'}`, occluded: false };
     }
     if (seen.verdict === 'clear') return null;
-    return seen.verdict === 'occupied' ? `the old plate is stuck on the front of the printer${a.pushed ? ', also after the bed pushed it' : ''}` : `the camera cannot tell whether the old plate is off the printer (${seen.why})`;
+    return seen.verdict === 'occupied'
+      ? { why: `the old plate is stuck on the front of the printer${a.pushed ? ', also after the bed pushed it' : ''}`, occluded: false }
+      : { why: `the camera cannot tell whether the old plate is off the printer (${seen.why})`, occluded: isOccluded(seen) };
   }
 
   // Asked right before every step that moves the printer by itself: why not, or nothing.
