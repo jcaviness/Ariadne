@@ -8,5 +8,6 @@
     "color": "red"
   },
   "layer_height_mm": 0.2,
-  "infill_pct": 15
+  "infill_pct": 15,
+  "brim": "none"
 }

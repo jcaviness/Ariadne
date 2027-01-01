@@ -1,8 +1,8 @@
 # Parts for the setup
 
-Printed parts that help Ariadne. `deploy/setup.sh trial parts/<folder>` slices a set and sends nothing. To print one, copy the designs and then the job files into `Inbox`. None of them has been printed yet.
+Printed parts that help Ariadne. `deploy/setup.sh trial parts/<folder>` slices a set and sends nothing. To print one, copy the designs and then the job files into `Inbox`. Only the boat has been printed so far.
 
-## toy-boat-whale: the next test, two plates
+## toy-boat-whale: two plates
 
 A small harbor boat and a round whale, one to a plate, for the first real run of a set from start to end. Original designs, each in one piece with a wide flat foot, no supports and nothing small that could break off.
 
@@ -41,3 +41,4 @@ Three original parametric OpenSCAD print-in-place articulated toys designed for 
 
 - **TOY-3 (Articulated caterpillar)** and **TOY-4 (Articulated whale)**: a two-plate set (`articulated-toys`) in blue PLA so both print from one slot without a color change.
 - **TOY-5 (Flexi dinosaur)**: standalone job in red PLA.
+- All three set `"brim": "none"`. A brim would glue the links to each other, and a plate that failed is otherwise sliced again with one. Every link stands on a wide foot of its own, so none is needed. Keep this in any jointed design.
