@@ -10,6 +10,7 @@ import { decode } from './vision.js';
 import { watchProven } from './seen.js';
 import { Detector, VIEW, look, strands, forget, watchBox } from './watch.js';
 import { statusText } from './status.js';
+import { approvalValid, effectiveMaxMinutes, writePendingFile } from './approval.js';
 import { pickSlot, spool, colorName } from './filament.js';
 import { plates, setIds, setView, clash, queue } from './sets.js';
 import { FIND, FIND_POINT, FIND_MARGIN, cornerClear, swapSteps, pushSteps } from './moves.js';
@@ -153,11 +154,12 @@ export class Pipeline {
     try {
       const guide = readFileSync(GUIDE);
       if (p.guide !== sha256(guide)) { await this.store.page('AGENTS.md', guide); p.guide = sha256(guide); }
-      const text = statusText({ mode: this.cfg.mode, state: s, trays: s.trays, status, missing: this.missing });
+      const text = statusText({ mode: this.cfg.mode, state: s, trays: s.trays, status, missing: this.missing, maxJobMinutes: this.cfg.limits?.maxJobMinutes || 0, requireApproval: !!this.cfg.approval?.required });
       if (p.status === sha256(text) && this.now() - p.at < 3600000) return;
       const at = new Date(this.now()).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
       await this.store.page('STATUS.txt', Buffer.from(`Ariadne status, written ${at}. More than two hours old means Ariadne is not running.\n\n${text}`));
       Object.assign(p, { status: sha256(text), at: this.now() });
+      writePendingFile(this.cfg.stateDir, s);
     } catch (e) { this.say('status_page_failed', { error: e.message }); }
   }
 
@@ -523,15 +525,22 @@ export class Pipeline {
     await this.redo();
     let files;
     try { files = await this.store.list('Inbox'); } catch (e) { this.alert('The print inbox cannot be read.'); this.say('inbox_unreadable', { error: e.message }); return; }
-    // Taking a job's file out of Inbox before it prints takes the job back.
-    for (const j of Object.values(this.state.jobs)) if (['ready', 'dry_run_ok', 'rejected'].includes(j.phase) && j.files?.length && !files.some((x) => x.path === j.files[0].path)) j.phase = 'withdrawn';
-    for (const f of files.filter((x) => /\.json$/i.test(x.name))) {
-      try { await this.take(f, files); } catch (e) { this.say('job_error', { file: f.name, error: e.message }); }
+    let pendingFiles = [];
+    try { pendingFiles = await this.store.list('Pending'); } catch { pendingFiles = []; }
+    const allPaths = new Set([...files.map((x) => x.path), ...pendingFiles.map((x) => x.path)]);
+    // Taking a job's file out of Inbox/Pending before it prints takes the job back.
+    for (const j of Object.values(this.state.jobs)) if (['pending', 'ready', 'dry_run_ok', 'rejected'].includes(j.phase) && j.files?.length && !allPaths.has(j.files[0].path)) j.phase = 'withdrawn';
+    for (const f of pendingFiles.filter((x) => /\.json$/i.test(x.name))) {
+      try { await this.take(f, pendingFiles, 'Pending'); } catch (e) { this.say('job_error', { file: f.name, error: e.message }); }
     }
+    for (const f of files.filter((x) => /\.json$/i.test(x.name))) {
+      try { await this.take(f, files, 'Inbox'); } catch (e) { this.say('job_error', { file: f.name, error: e.message }); }
+    }
+    writePendingFile(this.cfg.stateDir, this.state);
   }
 
-  async take(f, files) {
-    const raw = await this.store.read('Inbox', f), parsed = parseJob(raw.toString('utf8'));
+  async take(f, files, folder = 'Inbox') {
+    const raw = await this.store.read(folder, f), parsed = parseJob(raw.toString('utf8'));
     if (!parsed.ok) {
       const key = parsed.id && /^[\w-]{1,64}$/.test(parsed.id) ? parsed.id : `bad-${sha256(raw).slice(0, 8)}`;
       // A bad file never replaces what is known about a good job of the same number.
@@ -544,11 +553,16 @@ export class Pipeline {
     }
     const job = parsed.job, src = files.find((x) => x.name === job.source_file), id = job.job_id, known = this.state.jobs[id];
     if (!src) { if (!known) { this.missing[id] = job.source_file; this.say('waiting_for_file', { job: id }); } return; }
-    const source = await this.store.read('Inbox', src), hash = sha256(Buffer.concat([raw, source]));
+    const source = await this.store.read(folder, src), hash = sha256(Buffer.concat([raw, source]));
     if (known?.phase === 'printing' || this.state.active?.jobId === id) return;
     if (known && known.hash === hash && known.phase !== 'withdrawn') {
       if (known.phase === 'rejected') this.late(known, `Job ${id} was rejected: ${known.errors[0]}.`);
       if (known.phase === 'replaced') await this.archive(id); // it could not be moved out of Inbox before
+      if (known.phase === 'ready' && this.cfg.approval?.required && !approvalValid(known)) {
+        known.phase = 'pending';
+        known.why = 'approval missing or no longer matches content';
+        this.save();
+      }
       return;
     }
     if (known?.phase === 'done') { this.alert(`Job ${id} was already printed. Give a new job its own number.`); return; }
@@ -563,15 +577,30 @@ export class Pipeline {
       if (/could not start|ENOENT|profile not found/.test(e.message)) { this.alert('The slicer is not set up on this machine, so jobs cannot be prepared.'); this.say('setup_error', { error: e.message }); return; }
       r = { ok: false, stage: 'prepare', errors: [e.message] };
     }
+    // Print-time limit (#44): ARIADNE_MAX_JOB_MINUTES and/or per-job max_minutes (can only lower the cap).
+    const cap = effectiveMaxMinutes(this.cfg.limits?.maxJobMinutes || 0, job.max_minutes || 0);
+    if (r.ok && cap > 0 && r.sliced?.minutes > cap) {
+      r = { ...r, ok: false, stage: 'time_limit', errors: [`REFUSED: ${Math.round(r.sliced.minutes)} min is over the ${cap} min limit`] };
+    }
     const report = { job_id: id, part_name: job.part_name, ok: r.ok, stage: r.stage, errors: r.errors, mesh: r.mesh, sliced: r.sliced && { minutes: r.sliced.minutes, layers: r.sliced.layers, grams: r.sliced.grams }, source_sha256: sha256(source), at: new Date(this.now()).toISOString() };
     if (r.file && r.ok) await this.store.put('Sliced', `${id}.gcode.3mf`, readFileSync(r.file));
     await this.store.put('Sliced', `${id}.slice_report.json`, Buffer.from(JSON.stringify(report, null, 2)));
     const files2 = [f, src], name = String(job.part_name || '').replace(/\s+/g, ' ').slice(0, 60), since = this.now(), old = job.replaces !== id && this.state.jobs[job.replaces];
-    if (old && ['ready', 'dry_run_ok', 'rejected'].includes(old.phase)) old.phase = 'replaced';
-    this.state.jobs[id] = !r.ok ? { hash, name, phase: 'rejected', errors: r.errors, files: files2, since, set: no ? undefined : job.set } : { hash, name, phase: job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live' ? 'dry_run_ok' : 'ready', live: this.cfg.mode === 'live', job, file: r.file, fileSha: sha256(readFileSync(r.file)), files: files2, minutes: r.sliced?.minutes, grams: r.sliced?.grams, bounds: r.sliced?.bounds || null, set: job.set, since };
+    if (old && ['pending', 'ready', 'dry_run_ok', 'rejected'].includes(old.phase)) old.phase = 'replaced';
+    const fileSha = r.ok && r.file ? sha256(readFileSync(r.file)) : undefined;
+    const changedAfterApproval = Boolean(known?.approval && (known.hash !== hash || known.fileSha !== fileSha));
+    const needsApproval = folder === 'Pending' || !!this.cfg.approval?.required;
+    const isDry = job.mode === 'dry_run_fallback' || this.cfg.mode !== 'live';
+    const nextPhase = !r.ok ? 'rejected' : needsApproval ? 'pending' : isDry ? 'dry_run_ok' : 'ready';
+    const why = nextPhase === 'pending'
+      ? (changedAfterApproval ? "changed after approval — needs Jon's OK again" : folder === 'Inbox' && this.cfg.approval?.required ? "placed directly in Inbox while approval is required — waiting for Jon's OK" : "waiting for Jon's OK in chat")
+      : undefined;
+    this.state.jobs[id] = !r.ok
+      ? { hash, name, phase: 'rejected', errors: r.errors, files: files2, since, set: no ? undefined : job.set }
+      : { hash, name, phase: nextPhase, live: this.cfg.mode === 'live', job, file: r.file, fileSha, files: files2, minutes: r.sliced?.minutes, grams: r.sliced?.grams, bounds: r.sliced?.bounds || null, set: job.set, priority: job.priority ?? 0, since, ...(why ? { why } : {}), ...(folder === 'Inbox' && this.cfg.approval?.required ? { directInbox: true } : {}) };
     this.save();
     if (old?.phase === 'replaced') await this.archive(job.replaces);
-    if (r.ok) this.say('sliced', { job: id, minutes: r.sliced?.minutes, mode: job.mode });
+    if (r.ok) this.say(nextPhase === 'pending' ? 'pending_approval' : 'sliced', { job: id, minutes: r.sliced?.minutes, mode: job.mode, folder });
   }
 
   // Decide the next move for the oldest ready job: print, swap the plate, wait, or stop.
@@ -580,6 +609,14 @@ export class Pipeline {
     const line = queue(s.jobs, this.cfg.mode === 'live' ? ['ready'] : ['ready', 'dry_run_ok']);
     for (const [, j] of line) delete j.why;
     if (s.hold || !line.length) return null;
+    if (this.cfg.approval?.required) {
+      for (const [id, j] of line) {
+        if (!approvalValid(j)) { j.phase = 'pending'; j.why = 'approval missing or no longer matches content'; this.say('approval_required', { job: id }); }
+      }
+      const gated = line.filter(([, j]) => j.phase !== 'pending');
+      if (!gated.length) return null;
+      line.splice(0, line.length, ...gated);
+    }
     if (!status) { this.alert(`Job ${line[0][0]} is ready, but the printer cannot be reached.`); return null; }
     // A job whose filament is not loaded lets the others go first.
     // A set starts once all of its plates are accepted, so that a missing one is found before the first has printed.

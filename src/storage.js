@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, writeFileSync, mkdirSync, renameSync, exists
 import { join } from 'node:path';
 import { run } from './util.js';
 
-const BOX = ['Inbox', 'Sliced', 'Done'];
+const BOX = ['Pending', 'Inbox', 'Sliced', 'Done'];
 // The two pages Ariadne itself keeps at the top of the print folder, for whoever sends jobs.
 const PAGES = ['STATUS.txt', 'AGENTS.md'];
 const page = (name) => { if (!PAGES.includes(name)) throw new Error('unknown page'); return name; };
@@ -17,9 +17,10 @@ export class LocalStore {
   async put(box, name, data) { check(box); writeFileSync(join(this.dir, box, name), data); }
   async page(name, data) { const to = join(this.dir, page(name)); writeFileSync(`${to}.new`, data); renameSync(`${to}.new`, to); }
   async archive(f, prefix) {
+    const fromBox = existsSync(join(this.dir, 'Inbox', f.path)) ? 'Inbox' : existsSync(join(this.dir, 'Pending', f.path)) ? 'Pending' : 'Inbox';
     let to = join(this.dir, 'Done', `${prefix}_${f.path}`);
     if (existsSync(to)) to += `.${Date.now()}`;
-    renameSync(join(this.dir, 'Inbox', f.path), to);
+    renameSync(join(this.dir, fromBox, f.path), to);
   }
 }
 

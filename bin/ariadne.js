@@ -14,6 +14,7 @@ import { openHa } from '../src/ha.js';
 import { openStore } from '../src/storage.js';
 import { buildSettings } from '../src/slicer.js';
 import { checkSwapGcode, extractSwap, sha256 } from '../src/gcode3mf.js';
+import { approveJobs, rejectJobs, bumpJob, pendingList } from '../src/approval.js';
 
 // deploy/setup.sh unpacks ffmpeg and OpenSCAD here when the machine has none; typed commands should find them too.
 process.env.PATH += `:${join(homedir(), '.local/opt/ariadne-tools/bin')}`;
@@ -30,6 +31,12 @@ ariadne plate check [corner|front] look at the plate now, or at one of the other
 ariadne watch <picture...>         how much loose plastic the spaghetti check sees in saved pictures; 0 is none
 ariadne watch prove <folder>       folder has strands/ (pictures of loose strands on this printer) and good/ (everything else it may see)
 ariadne plates <0-10>              spare plates in the changer
+ariadne pending                    list jobs waiting for Jon's OK in chat
+ariadne approve <job_id...> --by "<who>" --quote "<exact words>"
+                                   record Jon's approval and let pending job(s) print
+ariadne reject <job_id...> [--by "<who>"] [--quote "<why>"]
+                                   mark pending or ready job(s) withdrawn
+ariadne bump <job_id> [priority]   raise a job's queue priority (or set -100..100)
 ariadne swapfile <file>            check a plate changer file and print its fingerprint
 ariadne swapfrom <file>            print the swap moves found in the maker's self-test G-code
 ariadne resume                     carry on after a stop
@@ -128,7 +135,7 @@ function ticker(lock) {
 async function main() {
   if (cmd === 'swapfrom') { try { process.stdout.write(extractSwap(readFileSync(sub, 'utf8'))); return 0; } catch (e) { console.log(e.message); return 1; } }
   if (cmd === 'swapfile') { const t = readFileSync(sub, 'utf8'), c = checkSwapGcode(t); console.log(c.ok ? `ok ${sha256(t)}` : c.errors.join('\n')); return c.ok ? 0 : 1; }
-  if (!['tick', 'doctor', 'plate', 'plates', 'watch', 'resume', 'status'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
+  if (!['tick', 'doctor', 'plate', 'plates', 'watch', 'resume', 'status', 'pending', 'approve', 'reject', 'bump'].includes(cmd)) { console.log(HELP); return cmd ? 2 : 0; }
   if (cmd === 'plate' && sub === 'snap') return await plateCommand(); // only reads the camera, so it never holds up a print
   if (cmd === 'watch') {
     if (!cfg.watch.dir || !sub) throw new Error(sub ? 'the spaghetti check is switched off; run deploy/setup.sh watch' : 'usage: watch <picture...> or watch prove <folder>');
@@ -165,6 +172,29 @@ async function main() {
     const p = pipeline();
     if (cmd === 'plates') p.setPlates(Number(sub));
     if (cmd === 'resume') p.resume();
+    if (cmd === 'pending') { console.log(JSON.stringify(pendingList(p.state), null, 2)); return 0; }
+    if (cmd === 'approve' || cmd === 'reject') {
+      const args = [sub, ...rest].filter((x) => x !== undefined);
+      const ids = [];
+      let by = cmd === 'approve' ? '' : 'Jon', quote = '';
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--by' && i + 1 < args.length) by = args[++i];
+        else if (args[i] === '--quote' && i + 1 < args.length) quote = args[++i];
+        else ids.push(args[i]);
+      }
+      const res = cmd === 'approve'
+        ? approveJobs(p.state, cfg.stateDir, { jobIds: ids, by, quote })
+        : rejectJobs(p.state, cfg.stateDir, { jobIds: ids, by, quote });
+      p.save();
+      console.log(JSON.stringify({ ok: true, [cmd === 'approve' ? 'approved' : 'rejected']: res }, null, 2));
+      return 0;
+    }
+    if (cmd === 'bump') {
+      const priority = bumpJob(p.state, sub, rest[0]);
+      p.save();
+      console.log(JSON.stringify({ ok: true, job_id: sub, priority }, null, 2));
+      return 0;
+    }
     const { jobs, ...s } = p.state;
     console.log(JSON.stringify({ mode: cfg.mode, ...s, jobs: Object.fromEntries(Object.entries(jobs).map(([k, j]) => [k, j.phase])) }, null, 2));
     return 0;

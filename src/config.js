@@ -46,7 +46,8 @@ export function loadConfig(env = process.env) {
       openscad: env.ARIADNE_OPENSCAD_BIN || 'openscad',
       timeoutMs: num(env.ARIADNE_SLICER_TIMEOUT_MS, 600000),
     },
-    limits: { nozzle: num(env.ARIADNE_NOZZLE_MM, 0.4) },
+    limits: { nozzle: num(env.ARIADNE_NOZZLE_MM, 0.4), maxJobMinutes: num(env.ARIADNE_MAX_JOB_MINUTES, 0) },
+    approval: { required: bool(env.ARIADNE_REQUIRE_APPROVAL, false) },
     mqtt: {
       host: env.ARIADNE_HA_MQTT_HOST || '', port: num(env.ARIADNE_HA_MQTT_PORT, 1883),
       username: env.ARIADNE_HA_MQTT_USER || '', password: env.ARIADNE_HA_MQTT_PASSWORD || '',
