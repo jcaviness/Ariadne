@@ -74,10 +74,10 @@ test('jobs that name no color move from slot to slot, also when a file does not 
     assert.equal(new Set(r.starts.map((s) => s.slot)).size, 3, String(grams));
   }
 });
-test('a plate of a set that the camera missed stops the set until someone has looked', async () => {
+test('a plate of a set that the camera missed marks unseen and continues after normal plate checks (#45)', async () => {
   const r = set({ plates: 5 }); await r.tick(); r.rest(0); await r.tick(); r.finish(); let t = await r.tick();
-  assert.equal(phase(t, 'P-1'), 'unseen'); assert.match(t.state.alert, /P-1 was dumped before/); await r.tick(); assert.deepEqual(order(r), ['P-1']);
-  r.make().resume(); await r.tick(); await end(r); t = await end(r); assert.deepEqual(order(r), ['P-1', 'P-2', 'P-3']); assert.match(r.page(), /box: 2 of 3 printed/);
+  assert.equal(phase(t, 'P-1'), 'unseen'); assert.equal(t.state.hold, null);
+  await r.tick(); assert.deepEqual(order(r), ['P-1', 'P-2']);
 });
 test('a set waits until every plate is there, then prints in order from one slot', async () => {
   const r = rig({ status: { trays: SLOTS }, job: { job_id: 'P-1', ...plate(1) } }); r.send('P-3', plate(3)); let t = await r.tick(); t = await r.tick(11);

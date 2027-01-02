@@ -237,6 +237,12 @@ export class Pipeline {
         await this.dump(a.jobId, status, why);
         return;
       }
+      // Spare count says 0 while the cycler is on: alert and keep checking instead of stranding the failed plate behind a hold (#45).
+      if (!a.end?.empty && this.cfg.cycler.enabled && this.state.plates === 0) {
+        this.say('auto_recovery_waiting', { job: a.jobId, why: 'spare count says 0' });
+        this.alert(`Print ${a.jobId} failed (${why}), and the spare plate count says 0. Load spare plates or update the count so Ariadne can swap it out.`);
+        return;
+      }
       await this.picture();
       this.hold(a.stopping ? `print ${a.jobId} failed: ${a.stopping}` : `print ${a.jobId} did not finish`);
       return;
@@ -253,6 +259,17 @@ export class Pipeline {
     const end = await this.ended(a);
     // Neither printed nor failed until the camera has looked. Meanwhile no swap and no other job.
     if (end.wait) { this.alert(`Print ${a.jobId} has ended, but the camera cannot check how it came out: ${end.wait}. Nothing else starts until it can.`); return; }
+    // Transient/occluded unknown on the end check: wait and recheck for up to 30 min before holding (#45).
+    if (end.unsure && OCCLUDED_RE.test(end.unsure)) {
+      a.endWaitAt ||= this.now();
+      const elapsed = this.now() - a.endWaitAt;
+      if (elapsed < SWAP_WAIT_MS) {
+        this.say('end_check_waiting', { job: a.jobId, why: end.unsure, waited_s: Math.round(elapsed / 1000) });
+        this.alert(`Print ${a.jobId} has ended; waiting for a clear camera view (${end.unsure}). Rechecking automatically.`);
+        return;
+      }
+    }
+    delete a.endWaitAt;
     this.close(a, end.unsure ? null : end);
     Object.assign(this.state, { active: null, occupiedAt: null });
     this.save();
@@ -405,8 +422,11 @@ export class Pipeline {
     this.moved(a);
     Object.assign(s, { active: null, fresh: true, occupiedAt: null }); this.cleared();
     this.say('plate_swapped', { plates: s.plates });
-    // Nobody saw how the last print came out, so it may have failed, and the next one could fail the same way.
-    if (a.unseen) { this.hold(unseen(a)); return; }
+    // Nobody saw how the last print came out: keep it marked unseen and alert once, but let the next job run after normal plate checks (#45).
+    if (a.unseen) {
+      this.say('auto_recovered_unseen', { job: a.jobId });
+      this.alert(unseen(a));
+    }
     if (s.failures >= FAILS) this.hold(`${s.failures} prints in a row failed, so it is probably the printer or the filament`);
   }
 
@@ -646,8 +666,21 @@ export class Pipeline {
     const problems = liveProblems(this.cfg, { visionReady: this.plate.ready, watchReady: this.watchReady() });
     if (problems.length) { this.alert(`Not printing yet: ${problems[0]}.`); return plate; }
     try { await this.detector.open(); } catch (e) { this.alert(`Not printing yet: ${e.message}.`); return plate; }
-    if (plate.verdict === 'clear') { s.occupiedAt = null; await this.print(id, j); return plate; }
-    if (s.fresh) { this.hold(`the new plate did not pass the check (${plate.why})`); return plate; }
+    if (plate.verdict === 'clear') { s.occupiedAt = null; delete s.freshWaitAt; await this.print(id, j); return plate; }
+    if (s.fresh) {
+      if (isOccluded(plate)) {
+        s.freshWaitAt ||= this.now();
+        const elapsed = this.now() - s.freshWaitAt;
+        if (elapsed < SWAP_WAIT_MS) {
+          this.say('fresh_check_waiting', { job: id, why: plate.why, waited_s: Math.round(elapsed / 1000) });
+          this.alert(`Job ${id} is waiting: new plate check is temporarily unclear (${plate.why}). Rechecking automatically.`);
+          return plate;
+        }
+      }
+      delete s.freshWaitAt;
+      this.hold(`the new plate did not pass the check (${plate.why})`);
+      return plate;
+    }
     if (plate.verdict !== 'occupied') { s.occupiedAt = null; this.alert(`Job ${id} is waiting: ${plate.why}.`); return plate; }
     // Seen twice, at least a minute apart and not long ago, so a hand or a shadow never dumps a plate.
     const ago = this.now() - s.occupiedAt;
