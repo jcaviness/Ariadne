@@ -331,8 +331,9 @@ test('printBounds extracts extruded XY footprint after layer change and cornerCl
     'G2 X90 Y130 I20 J0 E2',
     '; EXECUTABLE_BLOCK_END',
   ].join('\n');
+  // CW semicircle over the top: exact swept bounds (never dips below Y=130).
   const ab = printBounds(arcGcode);
-  assert.deepEqual(ab, { minX: 50, maxX: 90, minY: 110, maxY: 150 });
+  assert.deepEqual(ab, { minX: 50, maxX: 90, minY: 130, maxY: 150 });
   assert.equal(cornerClear(ab), true);
   // Arc with missing I/J/R fails closed.
   assert.equal(printBounds('; LAYER_CHANGE\nG90\nM83\nG0 X50 Y130\nG2 X90 Y130 E2\n; EXECUTABLE_BLOCK_END\n'), null);
