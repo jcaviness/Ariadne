@@ -40,12 +40,11 @@ test('two failed prints in a row stop everything', async () => {
   assert.match(t.state.alert, /2 prints in a row failed/); await r.tick(); assert.equal(r.starts.length, 2);
   const g = await underway(); g.send('ZZ-3'); await g.tick(); g.rest(); g.loose = 3; await g.tick(); g.loose = 0; g.finish(); await g.tick(); g.rest(); await g.tick(); g.finish(); t = await g.tick(); assert.equal(t.state.failures, 0, 'a good one in between'); assert.equal(g.starts.length, 3);
 });
-for (const broken of ['noDetector', 'dark']) test(`the camera cannot take its last look (${broken}): the plate goes, nobody claims it printed, and nothing else starts`, async () => {
+for (const broken of ['noDetector', 'dark']) test(`the camera cannot take its last look (${broken}): the plate goes, nobody claims it printed, and the queue alerts instead of holding (#45)`, async () => {
   const r = await underway(); r.rest(); r[broken] = true; let t = await r.tick(); assert.match(t.state.alert, /cannot check how it came out/); r.finish(); t = await r.tick();
   assert.equal(phase(t), 'unseen'); assert.match(r.line(JOB.job_id), /nobody knows how it came out/); assert.match(t.state.alert, /before the camera could look/); assert.equal(t.state.plates, 2);
   if (broken === 'dark') { t = await r.tick(); assert.match(t.state.alert, /camera cannot check the new one/); assert.equal(r.starts.length, 1); }
-  r[broken] = false; t = await r.tick(); assert.match(t.state.hold.why, /See in the basket/); await r.tick(); assert.equal(r.starts.length, 1); assert.equal(t.state.failures, 0);
-  r.make().resume(); t = await r.tick(); assert.equal(r.starts.length, 2); assert.equal(phase(t), 'unseen'); assert.equal(t.state.plates, 2, 'counted once');
+  r[broken] = false; t = await r.tick(); assert.equal(t.state.hold, null); assert.equal(r.starts.length, 2); assert.equal(phase(t), 'unseen'); assert.equal(t.state.plates, 2, 'counted once');
 });
 test('the last look goes by the rest itself: also in its second half, never before or after it, and not when the swap began meanwhile', async () => {
   const late = await underway(); late.rest(1); await late.tick(); assert.equal(late.ends, 1); late.finish(); assert.equal(phase(await late.tick()), 'done');
@@ -53,13 +52,13 @@ test('the last look goes by the rest itself: also in its second half, never befo
   for (const [min, looks] of [[0, 0], [1, 1]]) {
     const r = await underway(); r.rest(min); r.end = 'clear'; r.onEnd = () => { r.now = { ...r.now, remainingMin: 0 }; };
     await r.tick(); assert.equal(r.ends, looks); assert.equal(r.stops, 0, 'never stopped in the middle of a swap');
-    r.finish(); const t = await r.tick(); assert.equal(phase(t), 'unseen'); assert.match(t.state.hold.why, /See in the basket/); assert.deepEqual(r.kinds(), ['print']);
+    r.finish(); const t = await r.tick(); assert.equal(phase(t), 'unseen'); assert.equal(t.state.hold, null); assert.equal(t.state.active?.jobId, 'ZZ-2');
   }
 });
 test('a camera that cannot tell how a print came out looks again, and never calls it printed', async () => {
   const r = await underway(); r.rest(); r.end = 'unknown'; let t = await r.tick(); assert.match(t.state.alert, /cannot check how it came out/); r.end = 'occupied'; r.rest(1); await r.tick(); r.finish(); t = await r.tick();
   assert.equal(phase(t), 'done'); assert.equal(t.state.hold, null);
-  const u = await underway(); u.end = 'unknown'; u.rest(); await u.tick(); u.finish(); t = await u.tick(); assert.equal(phase(t), 'unseen'); assert.ok(t.state.hold);
+  const u = await underway(); u.end = 'unknown'; u.rest(); await u.tick(); u.finish(); t = await u.tick(); assert.equal(phase(t), 'unseen'); assert.equal(t.state.hold, null);
   const stay = rig({ plates: 0 }); await stay.tick(); stay.end = 'unknown'; stay.finish(); t = await stay.tick(); assert.equal(phase(t), 'unseen'); assert.match(t.state.hold.why, /cannot tell how it came out/);
 });
 test('a spool changed after the slot was picked: no start, and the next pass picks again', async () => {
@@ -204,11 +203,11 @@ test('a printer that changed while the file was sent gets no start command', asy
   }
 });
 test('no print until the picture of the last print is taken, also after a failed one', async () => {
-  const r = rig({ plates: 0 }); r.noPicture = true; await r.tick(); r.finish('FAILED'); let t = await r.tick(); assert.equal(t.state.needPicture, true);
+  const r = rig({ plates: 0, cycler: false }); r.noPicture = true; await r.tick(); r.finish('FAILED'); let t = await r.tick(); assert.equal(t.state.needPicture, true);
   writeFileSync(join(r.dir, 'Inbox', 'job.json'), JSON.stringify({ ...JOB, job_id: 'ZZ-2' })); r.make().resume();
   t = await r.tick(); assert.equal(r.starts.length, 1); assert.match(t.state.alert, /picture of the last print/);
   r.noPicture = false; t = await r.tick(); assert.equal(r.plate.remembered, 1); assert.equal(r.starts.length, 2); assert.equal(t.state.alert, '');
-  const f = rig({ plates: 0 }); await f.tick(); f.finish('FAILED'); await f.tick(); await f.tick(); assert.equal(f.plate.remembered, 1);
+  const f = rig({ plates: 0, cycler: false }); await f.tick(); f.finish('FAILED'); await f.tick(); await f.tick(); assert.equal(f.plate.remembered, 1);
 });
 test('an alert goes away with its cause and is said again when it comes back', async () => {
   const r = rig({ verdicts: ['unknown', 'unknown', 'clear'] }), said = async () => (await r.tick()).messages.filter((m) => m.event === 'alert').length;
@@ -310,7 +309,7 @@ test('every job gets a plain answer', async () => {
   assert.match(r.line(JOB.job_id), /printing since .*takes about 30 minutes/); assert.match(r.line('ZZ-2'), /waiting: next in line/);
   assert.match(r.line('ZZ-4'), /gone\.stl is not in Inbox/); assert.match(r.line('bad-'), /REFUSED: job file is not valid JSON/); assert.match(r.line('ZZ-6'), /REFUSED: mesh is not watertight/);
   r.rest(); await r.tick(); r.finish(); await r.tick(); assert.match(r.line(JOB.job_id), /printed, finished/); assert.match(r.line('ZZ-2'), /printing/);
-  r.make().setPlates(0); r.finish('FAILED'); await r.tick(); assert.match(r.line('ZZ-2'), /FAILED/); assert.match(r.page(), /Ariadne is: stopped/);
+  r.make().setPlates(0); r.finish('FAILED'); await r.tick(); assert.match(r.line('ZZ-2'), /FAILED/); assert.match(r.page(), /spare plate count says 0/);
 });
 test('no plates left is on the status page too', async () => {
   const r = rig({ verdicts: ['occupied'], plates: 0 }); await r.tick(); await r.tick(); await r.tick();
@@ -483,6 +482,7 @@ test('auto-teach never adds a reference when the printer reports an error after 
 
 test('post-swap front check waits up to 30 min when occluded by a person/motion, then proceeds and teaches once clear', async () => {
   const r = rig({ verdicts: ['clear', 'clear'] });
+  writeFileSync(join(r.dir, 'Inbox', 'part.stl'), 'x');
   r.send('ZZ-2');
   r.fronts = [
     { verdict: 'unknown', away: true, why: 'camera or bed is not where it was when the check was set up' },
@@ -514,4 +514,32 @@ test('post-swap occlusion hard-holds after 30 minutes and never teaches', async 
   t = await r.tick(15);
   assert.ok(t.state.hold, 'hard-holds after 30 min window');
   assert.equal(r.plate.taught, 0, 'never teaches when hard-held');
+});
+
+test('fresh plate occluded unknown waits up to 30 min then holds, while confident occupied holds immediately (#45)', async () => {
+  const occ = { verdict: 'unknown', why: 'something is in view near the plate' };
+  const r = rig({ verdicts: ['clear'] });
+  await r.tick(); r.rest(); await r.tick(); r.finish(); await r.tick();
+  r.verdicts.splice(0, r.verdicts.length, occ, occ, 'clear'); r.checks = 0;
+  writeFileSync(join(r.dir, 'Inbox', 'part.stl'), 'x');
+  r.send('ZZ-2');
+  let t = await r.tick();
+  assert.equal(t.state.hold, null);
+  assert.match(t.state.alert, /temporarily unclear/);
+  t = await r.tick(5);
+  assert.equal(t.state.hold, null);
+  // Clears before 30 min -> starts next print without manual resume
+  t = await r.tick(2);
+  assert.equal(t.state.hold, null);
+  assert.equal(r.starts.length, 2);
+
+  // Confident occupied on fresh plate still holds immediately
+  const bad = rig({ verdicts: ['clear'] });
+  await bad.tick(); bad.rest(); await bad.tick(); bad.finish(); await bad.tick();
+  bad.verdicts.splice(0, bad.verdicts.length, 'occupied'); bad.checks = 0;
+  writeFileSync(join(bad.dir, 'Inbox', 'part.stl'), 'x');
+  bad.send('ZZ-2');
+  t = await bad.tick();
+  assert.ok(t.state.hold, 'confident occupied on fresh plate must hold');
+  assert.match(t.state.hold.why, /new plate did not pass the check/);
 });
