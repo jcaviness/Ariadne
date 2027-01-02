@@ -78,12 +78,22 @@ export function printBounds(text) {
     if (inPrint && extruding && hasX && hasY) {
       const pts = [[prevX, prevY], [x, y]];
       if (isArc) {
-        // Conservatively include the full circle box for G2/G3 arcs so bowed midpoints can never hide near the FIND corner.
+        // Exact swept-arc bounding box: endpoints plus only the cardinal extrema (0/90/180/270 deg) inside the CW/CCW sweep.
         const im = /I(-?[\d.]+)/.exec(line), jm = /J(-?[\d.]+)/.exec(line), rm = /R(-?[\d.]+)/.exec(line);
         if (im || jm) {
           const cx = prevX + (im ? +im[1] : 0), cy = prevY + (jm ? +jm[1] : 0);
           const rad = Math.hypot(prevX - cx, prevY - cy);
-          pts.push([cx - rad, cy - rad], [cx + rad, cy + rad]);
+          const full = Math.hypot(x - prevX, y - prevY) < 1e-6;
+          const twoPi = Math.PI * 2;
+          const norm = (a) => ((a % twoPi) + twoPi) % twoPi;
+          const ccw = /^G0*3\s/.test(line);
+          const a0 = Math.atan2(prevY - cy, prevX - cx);
+          const a1 = Math.atan2(y - cy, x - cx);
+          const sweep = full ? twoPi : norm(ccw ? a1 - a0 : a0 - a1);
+          for (const ang of [0, Math.PI / 2, Math.PI, -Math.PI / 2]) {
+            const d = norm(ccw ? ang - a0 : a0 - ang);
+            if (full || d <= sweep + 1e-9) pts.push([cx + rad * Math.cos(ang), cy + rad * Math.sin(ang)]);
+          }
         } else if (rm) {
           const rad = Math.abs(+rm[1]);
           pts.push([prevX - rad, prevY - rad], [prevX + rad, prevY + rad], [x - rad, y - rad], [x + rad, y + rad]);
